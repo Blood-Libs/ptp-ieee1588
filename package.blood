@@ -1,0 +1,13 @@
+/// Pure Blood zero-allocation IEEE 1588-2008 / IEEE 1588-2019 (PTPv2 / PTPv2.1)
+/// and IEEE 802.1AS (gPTP) binary wire codec, zero-alloc TLV iterator & typed
+/// TLV decoders, IEEE 1588-2019 §9.3 BMCA dataset comparison & E2E/P2P delay/offset
+/// engine in exact 128-bit arithmetic, and canonical zero-alloc (`SlicePtpWriter`)
+/// and growable (`PtpWriter`) wire writers over `[u8]`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ptp_ieee1588"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

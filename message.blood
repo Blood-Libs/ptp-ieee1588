@@ -1,0 +1,657 @@
+/// IEEE 1588-2008 / IEEE 1588-2019 (PTPv2 / PTPv2.1) & IEEE 802.1AS (gPTP)
+/// 34-byte common header (`PtpHeader`), all 10 Event & General message bodies
+/// (`Sync`, `DelayReq`, `PdelayReq`, `PdelayResp`, `FollowUp`, `DelayResp`,
+/// `PdelayRespFollowUp`, `Announce`, `Signaling`, `Management`), zero-allocation
+/// packet view (`PtpPacketView`), and stream framing iterators (`PtpPacketIter`,
+/// `FramedPtpIter`).
+namespace ptp_ieee1588
+
+// ---------------------------------------------------------------------------
+// Message Type & Control Field Constants (IEEE 1588-2019 Tables 36 & 41)
+// ---------------------------------------------------------------------------
+
+// Event messages (0x0..0x3) — timestamped at ingress/egress
+pub const MSG_SYNC: u8 = 0x0u8
+pub const MSG_DELAY_REQ: u8 = 0x1u8
+pub const MSG_PDELAY_REQ: u8 = 0x2u8
+pub const MSG_PDELAY_RESP: u8 = 0x3u8
+
+// General messages (0x8..0xD)
+pub const MSG_FOLLOW_UP: u8 = 0x8u8
+pub const MSG_DELAY_RESP: u8 = 0x9u8
+pub const MSG_PDELAY_RESP_FOLLOW_UP: u8 = 0xAu8
+pub const MSG_ANNOUNCE: u8 = 0xBu8
+pub const MSG_SIGNALING: u8 = 0xCu8
+pub const MSG_MANAGEMENT: u8 = 0xDu8
+
+// Legacy IEEE 1588-2008 Table 23 controlField values (0x00 in IEEE 1588-2019)
+pub const CTRL_SYNC: u8 = 0x00u8
+pub const CTRL_DELAY_REQ: u8 = 0x01u8
+pub const CTRL_FOLLOW_UP: u8 = 0x02u8
+pub const CTRL_DELAY_RESP: u8 = 0x03u8
+pub const CTRL_MANAGEMENT: u8 = 0x04u8
+pub const CTRL_OTHER: u8 = 0x05u8
+
+// Fixed message body lengths (bytes, excluding 34B header and TLV suffix)
+pub const BODY_LEN_SYNC: u64 = 10u64
+pub const BODY_LEN_DELAY_REQ: u64 = 10u64
+pub const BODY_LEN_PDELAY_REQ: u64 = 20u64
+pub const BODY_LEN_PDELAY_RESP: u64 = 20u64
+pub const BODY_LEN_FOLLOW_UP: u64 = 10u64
+pub const BODY_LEN_DELAY_RESP: u64 = 20u64
+pub const BODY_LEN_PDELAY_RESP_FOLLOW_UP: u64 = 20u64
+pub const BODY_LEN_ANNOUNCE: u64 = 30u64
+pub const BODY_LEN_SIGNALING: u64 = 10u64
+pub const BODY_LEN_MANAGEMENT: u64 = 14u64
+
+// ---------------------------------------------------------------------------
+// 1. MessageType & ManagementAction
+// ---------------------------------------------------------------------------
+
+/// All 10 IEEE 1588-2008 / IEEE 1588-2019 message types (4 Event + 6 General).
+@derive(Copy, Eq, Show)
+pub enum MessageType {
+    Sync
+    DelayReq
+    PdelayReq
+    PdelayResp
+    FollowUp
+    DelayResp
+    PdelayRespFollowUp
+    Announce
+    Signaling
+    Management
+}
+
+/// Decodes a 4-bit `messageType` code (`0x0..0x3` or `0x8..0xD`).
+@inline(always)
+pub fn MessageType.from_u8(raw: u8) -> MessageType fails { PtpError } {
+    match raw {
+        0x0u8 => .Sync,
+        0x1u8 => .DelayReq,
+        0x2u8 => .PdelayReq,
+        0x3u8 => .PdelayResp,
+        0x8u8 => .FollowUp,
+        0x9u8 => .DelayResp,
+        0xAu8 => .PdelayRespFollowUp,
+        0xBu8 => .Announce,
+        0xCu8 => .Signaling,
+        0xDu8 => .Management,
+        _ => fail .UnknownMessageType { raw },
+    }
+}
+
+/// Encodes `MessageType` to its 4-bit wire nibble.
+@inline(always)
+pub fn MessageType.to_u8(mt: MessageType) -> u8 {
+    match mt {
+        .Sync => MSG_SYNC,
+        .DelayReq => MSG_DELAY_REQ,
+        .PdelayReq => MSG_PDELAY_REQ,
+        .PdelayResp => MSG_PDELAY_RESP,
+        .FollowUp => MSG_FOLLOW_UP,
+        .DelayResp => MSG_DELAY_RESP,
+        .PdelayRespFollowUp => MSG_PDELAY_RESP_FOLLOW_UP,
+        .Announce => MSG_ANNOUNCE,
+        .Signaling => MSG_SIGNALING,
+        .Management => MSG_MANAGEMENT,
+    }
+}
+
+/// Returns `true` for Event messages (`Sync`, `DelayReq`, `PdelayReq`, `PdelayResp`).
+@inline(always)
+pub fn MessageType.is_event(mt: MessageType) -> bool {
+    (mt.to_u8() & 0x08u8) == 0u8
+}
+
+/// Returns `true` for General messages (`FollowUp`, `DelayResp`, `PdelayRespFollowUp`,
+/// `Announce`, `Signaling`, `Management`).
+@inline(always)
+pub fn MessageType.is_general(mt: MessageType) -> bool {
+    (mt.to_u8() & 0x08u8) != 0u8
+}
+
+/// Returns the fixed message body length in bytes (excluding 34B header and TLVs).
+@inline(always)
+pub fn MessageType.body_len(mt: MessageType) -> u64 {
+    match mt {
+        .Sync => BODY_LEN_SYNC,
+        .DelayReq => BODY_LEN_DELAY_REQ,
+        .PdelayReq => BODY_LEN_PDELAY_REQ,
+        .PdelayResp => BODY_LEN_PDELAY_RESP,
+        .FollowUp => BODY_LEN_FOLLOW_UP,
+        .DelayResp => BODY_LEN_DELAY_RESP,
+        .PdelayRespFollowUp => BODY_LEN_PDELAY_RESP_FOLLOW_UP,
+        .Announce => BODY_LEN_ANNOUNCE,
+        .Signaling => BODY_LEN_SIGNALING,
+        .Management => BODY_LEN_MANAGEMENT,
+    }
+}
+
+/// Returns the minimum valid `messageLength` (`34 + body_len`).
+@inline(always)
+pub fn MessageType.min_message_len(mt: MessageType) -> u16 {
+    (PTP_HEADER_LEN + mt.body_len()).to_u16()
+}
+
+/// Returns the IEEE 1588-2008 legacy `controlField` code for `mt`.
+@inline(always)
+pub fn MessageType.legacy_control_field(mt: MessageType) -> u8 {
+    match mt {
+        .Sync => CTRL_SYNC,
+        .DelayReq => CTRL_DELAY_REQ,
+        .FollowUp => CTRL_FOLLOW_UP,
+        .DelayResp => CTRL_DELAY_RESP,
+        .Management => CTRL_MANAGEMENT,
+        _ => CTRL_OTHER,
+    }
+}
+
+/// Requested action in an IEEE 1588-2019 §15.4.1.6 `Management` message.
+@derive(Copy, Eq, Show)
+pub enum ManagementAction {
+    Get
+    Set
+    Response
+    Command
+    Acknowledge
+    Reserved { pub raw: u8 }
+}
+
+/// Decodes the 4-bit `actionField` (`0x0..0xF`).
+@inline(always)
+pub fn ManagementAction.from_u8(raw: u8) -> ManagementAction {
+    match raw & 0x0Fu8 {
+        0x0u8 => .Get,
+        0x1u8 => .Set,
+        0x2u8 => .Response,
+        0x3u8 => .Command,
+        0x4u8 => .Acknowledge,
+        other => .Reserved { raw: other },
+    }
+}
+
+/// Encodes `ManagementAction` to its 4-bit wire code.
+@inline(always)
+pub fn ManagementAction.to_u8(a: ManagementAction) -> u8 {
+    match a {
+        .Get => 0x0u8,
+        .Set => 0x1u8,
+        .Response => 0x2u8,
+        .Command => 0x3u8,
+        .Acknowledge => 0x4u8,
+        .Reserved { raw } => raw & 0x0Fu8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. 34-Byte Common PTP Header (IEEE 1588-2019 §13.3)
+// ---------------------------------------------------------------------------
+
+/// 34-byte common header present on every IEEE 1588-2008 / IEEE 1588-2019 PTP packet.
+@derive(Copy, Eq, Show)
+pub struct PtpHeader {
+    /// 12-bit `sdoId` (`majorSdoId` / `transportSpecific` in byte 0 high nibble, `minorSdoId` in byte 5).
+    pub sdo_id: SdoId
+    /// 4-bit PTP message type (byte 0 low nibble).
+    pub message_type: MessageType
+    /// 4-bit `major` (`2`) and 4-bit `minor` (`0` or `1`) PTP version (byte 1).
+    pub version: PtpVersion
+    /// Total message length in octets including 34B header, body, and TLV suffix (bytes 2..4).
+    pub message_length: u16
+    /// PTP domain number `0..=255` (byte 4).
+    pub domain_number: u8
+    /// 16-bit header flag bitfield (bytes 6..8).
+    pub flags: PtpFlags
+    /// 64-bit Q48.16 sub-nanosecond correction field (bytes 8..16).
+    pub correction_field: ScaledNs
+    /// 32-bit `messageTypeSpecific` field (bytes 16..20; reserved/0 in 1588-2008).
+    pub message_type_specific: u32
+    /// 10-byte sending port identity (bytes 20..30).
+    pub source_port_identity: PortIdentity
+    /// 16-bit rolling sequence identifier (bytes 30..32).
+    pub sequence_id: u16
+    /// 8-bit `controlField` (byte 32; `0x00` in 1588-2019, Table 23 in 1588-2008).
+    pub control_field: u8
+    /// Signed base-2 log message interval (byte 33; `0x7F` = 127 when unused).
+    pub log_message_interval: i8
+}
+
+/// Returns the 4-bit `majorSdoId` (formerly `transportSpecific`).
+@inline(always)
+pub fn PtpHeader.major_sdo_id(h: PtpHeader) -> u8 {
+    h.sdo_id.major()
+}
+
+/// Alias for `major_sdo_id` (IEEE 1588-2008 terminology `transportSpecific`).
+@inline(always)
+pub fn PtpHeader.transport_specific(h: PtpHeader) -> u8 {
+    h.sdo_id.major()
+}
+
+/// Returns the 8-bit `minorSdoId`.
+@inline(always)
+pub fn PtpHeader.minor_sdo_id(h: PtpHeader) -> u8 {
+    h.sdo_id.minor()
+}
+
+/// Constructs a default PTPv2.1 (`version = 2.1`, `sdo_id = 0`) header for `message_type`.
+pub fn PtpHeader.new(
+    message_type: MessageType,
+    domain_number: u8,
+    source_port_identity: PortIdentity,
+    sequence_id: u16,
+) -> PtpHeader {
+    PtpHeader {
+        sdo_id: SdoId.default_ptp(),
+        message_type,
+        version: PtpVersion.v2_1(),
+        message_length: message_type.min_message_len(),
+        domain_number,
+        flags: PtpFlags.empty(),
+        correction_field: ScaledNs.zero(),
+        message_type_specific: 0u32,
+        source_port_identity,
+        sequence_id,
+        control_field: 0u8,
+        log_message_interval: 0i8,
+    }
+}
+
+/// Fast 2-byte PTPv2 compatibility check (`buf.len() >= 2 && (buf[1] & 0x0F) == 2`).
+@inline(always)
+pub fn is_compatible_ptpv2(buf: [u8]) -> bool {
+    buf.len() >= 2u64 && (buf[1u64] & 0x0Fu8) == PTP_VERSION_MAJOR_V2
+}
+
+/// Parses and validates a 34-byte PTPv2 / PTPv2.1 common header from `buf[0..34]`.
+///
+/// Strictly enforces:
+/// - `buf.len() >= 34`
+/// - `version.major == 2`
+/// - valid 4-bit `messageType` (`0x0..0x3` or `0x8..0xD`)
+/// - `message_length >= 34 + body_len(messageType)`
+pub fn PtpHeader.parse(buf: [u8]) -> PtpHeader fails { PtpError } {
+    if buf.len() < PTP_HEADER_LEN {
+        fail .Truncated { needed: PTP_HEADER_LEN, available: buf.len() }
+    }
+    let b0: u8 = buf[0u64]
+    let b1: u8 = buf[1u64]
+    let version: PtpVersion = PtpVersion.from_byte(b1)
+    if version.major != PTP_VERSION_MAJOR_V2 {
+        fail .UnsupportedVersion { major: version.major, minor: version.minor }
+    }
+    let message_type: MessageType = MessageType.from_u8(b0 & 0x0Fu8)?
+    let message_length: u16 = read_u16_be(buf, 2u64)
+    let min_len: u16 = message_type.min_message_len()
+    if message_length < min_len {
+        fail .InvalidMessageLength { declared: message_length, min_required: min_len }
+    }
+    let major_sdo: u16 = ((b0 & 0xF0u8).to_u16()) << 4u16
+    let minor_sdo: u16 = buf[5u64].to_u16()
+    let sdo_id: SdoId = SdoId { value: major_sdo | minor_sdo }
+    let domain_number: u8 = buf[4u64]
+    let flags: PtpFlags = PtpFlags { raw: read_u16_be(buf, 6u64) }
+    let correction_field: ScaledNs = ScaledNs { raw: read_i64_be(buf, 8u64) }
+    let message_type_specific: u32 = read_u32_be(buf, 16u64)
+    let source_port_identity: PortIdentity = PortIdentity.parse_at(buf, 20u64)?
+    let sequence_id: u16 = read_u16_be(buf, 30u64)
+    let control_field: u8 = buf[32u64]
+    let log_message_interval: i8 = buf[33u64].to_i8()
+
+    PtpHeader {
+        sdo_id,
+        message_type,
+        version,
+        message_length,
+        domain_number,
+        flags,
+        correction_field,
+        message_type_specific,
+        source_port_identity,
+        sequence_id,
+        control_field,
+        log_message_interval,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. All 10 Typed Message Bodies
+// ---------------------------------------------------------------------------
+
+/// `0x0` `Sync` body (10 bytes, IEEE 1588-2019 §13.6).
+@derive(Copy, Eq, Show)
+pub struct SyncBody {
+    pub origin_timestamp: WireTimestamp
+}
+
+/// `0x1` `Delay_Req` body (10 bytes, IEEE 1588-2019 §13.6).
+@derive(Copy, Eq, Show)
+pub struct DelayReqBody {
+    pub origin_timestamp: WireTimestamp
+}
+
+/// `0x2` `Pdelay_Req` body (20 bytes: 10B `originTimestamp` + 10B reserved, §13.9).
+@derive(Copy, Eq, Show)
+pub struct PdelayReqBody {
+    pub origin_timestamp: WireTimestamp
+}
+
+/// `0x3` `Pdelay_Resp` body (20 bytes, IEEE 1588-2019 §13.10).
+@derive(Copy, Eq, Show)
+pub struct PdelayRespBody {
+    pub request_receipt_timestamp: WireTimestamp
+    pub requesting_port_identity: PortIdentity
+}
+
+/// `0x8` `Follow_Up` body (10 bytes, IEEE 1588-2019 §13.7).
+@derive(Copy, Eq, Show)
+pub struct FollowUpBody {
+    pub precise_origin_timestamp: WireTimestamp
+}
+
+/// `0x9` `Delay_Resp` body (20 bytes, IEEE 1588-2019 §13.8).
+@derive(Copy, Eq, Show)
+pub struct DelayRespBody {
+    pub receive_timestamp: WireTimestamp
+    pub requesting_port_identity: PortIdentity
+}
+
+/// `0xA` `Pdelay_Resp_Follow_Up` body (20 bytes, IEEE 1588-2019 §13.11).
+@derive(Copy, Eq, Show)
+pub struct PdelayRespFollowUpBody {
+    pub response_origin_timestamp: WireTimestamp
+    pub requesting_port_identity: PortIdentity
+}
+
+/// `0xB` `Announce` body (30 bytes, IEEE 1588-2019 §13.5).
+@derive(Copy, Eq, Show)
+pub struct AnnounceBody {
+    pub origin_timestamp: WireTimestamp
+    pub current_utc_offset: i16
+    pub reserved: u8
+    pub grandmaster_priority1: u8
+    pub grandmaster_clock_quality: ClockQuality
+    pub grandmaster_priority2: u8
+    pub grandmaster_identity: ClockIdentity
+    pub steps_removed: u16
+    pub time_source: TimeSource
+}
+
+/// `0xC` `Signaling` body (10 bytes, IEEE 1588-2019 §13.12; TLVs follow in suffix).
+@derive(Copy, Eq, Show)
+pub struct SignalingBody {
+    pub target_port_identity: PortIdentity
+}
+
+/// `0xD` `Management` body (14 bytes, IEEE 1588-2019 §15.4.1 Table 70; Management TLV follows).
+@derive(Copy, Eq, Show)
+pub struct ManagementBody {
+    pub target_port_identity: PortIdentity
+    pub starting_boundary_hops: u8
+    pub boundary_hops: u8
+    pub action: ManagementAction
+    pub reserved: u8
+}
+
+/// Discriminated union of all 10 IEEE 1588-2008 / IEEE 1588-2019 message bodies.
+@derive(Copy, Eq, Show)
+pub enum PtpBody {
+    Sync(SyncBody)
+    DelayReq(DelayReqBody)
+    PdelayReq(PdelayReqBody)
+    PdelayResp(PdelayRespBody)
+    FollowUp(FollowUpBody)
+    DelayResp(DelayRespBody)
+    PdelayRespFollowUp(PdelayRespFollowUpBody)
+    Announce(AnnounceBody)
+    Signaling(SignalingBody)
+    Management(ManagementBody)
+}
+
+/// Returns the `MessageType` corresponding to `body`.
+@inline(always)
+pub fn PtpBody.message_type(body: PtpBody) -> MessageType {
+    match body {
+        .Sync(_) => .Sync,
+        .DelayReq(_) => .DelayReq,
+        .PdelayReq(_) => .PdelayReq,
+        .PdelayResp(_) => .PdelayResp,
+        .FollowUp(_) => .FollowUp,
+        .DelayResp(_) => .DelayResp,
+        .PdelayRespFollowUp(_) => .PdelayRespFollowUp,
+        .Announce(_) => .Announce,
+        .Signaling(_) => .Signaling,
+        .Management(_) => .Management,
+    }
+}
+
+/// Returns the fixed byte size of `body`.
+@inline(always)
+pub fn PtpBody.wire_len(body: PtpBody) -> u64 {
+    body.message_type().body_len()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zero-Alloc PtpPacketView & Parsers
+// ---------------------------------------------------------------------------
+
+/// Complete zero-allocation parsed view of an IEEE 1588-2008 / 2019 PTP packet.
+///
+/// Borrows `tlv_bytes` and `wire_bytes` directly from the caller's `[u8]` buffer
+/// with **0 heap allocations**.
+@derive(Copy)
+pub struct PtpPacketView {
+    pub header: PtpHeader
+    pub body: PtpBody
+    /// Validated TLV suffix bytes (`wire_bytes[34 + body_len .. message_length]`).
+    pub tlv_bytes: [u8]
+    /// Exact packet slice `buf[0 .. message_length]`.
+    pub wire_bytes: [u8]
+}
+
+/// Returns a zero-allocation `TlvIter` over this packet's validated TLV suffix.
+@inline(always)
+pub fn PtpPacketView.tlvs(pkt: PtpPacketView) -> TlvIter {
+    TlvIter.new(pkt.tlv_bytes)
+}
+
+/// Returns `true` if this packet carries at least one TLV.
+@inline(always)
+pub fn PtpPacketView.has_tlvs(pkt: PtpPacketView) -> bool {
+    !pkt.tlv_bytes.is_empty()
+}
+
+/// Parses a single IEEE 1588-2008 / IEEE 1588-2019 packet from `buf`.
+///
+/// Trailing link-layer padding beyond `header.message_length` is ignored per
+/// IEEE 1588-2019 §13.3.2.4 (use `parse_packet_exact` to forbid trailing bytes).
+/// Strictly validates `version_ptp == 2`, `message_length >= 34 + body_len`,
+/// timestamp `nanos < 1_000_000_000`, and even-length bounded TLV suffix framing.
+pub fn parse_packet(buf: [u8]) -> PtpPacketView fails { PtpError } {
+    let header: PtpHeader = PtpHeader.parse(buf)?
+    let msg_len: u64 = header.message_length.to_u64()
+    if buf.len() < msg_len {
+        fail .Truncated { needed: msg_len, available: buf.len() }
+    }
+    let b: u64 = PTP_HEADER_LEN
+    let body_len: u64 = header.message_type.body_len()
+
+    let body: PtpBody = match header.message_type {
+        .Sync => {
+            let ts: WireTimestamp = WireTimestamp.parse_at(buf, b)?
+            .Sync(SyncBody { origin_timestamp: ts })
+        }
+        .DelayReq => {
+            let ts: WireTimestamp = WireTimestamp.parse_at(buf, b)?
+            .DelayReq(DelayReqBody { origin_timestamp: ts })
+        }
+        .PdelayReq => {
+            let ts: WireTimestamp = WireTimestamp.parse_at(buf, b)?
+            .PdelayReq(PdelayReqBody { origin_timestamp: ts })
+        }
+        .PdelayResp => {
+            let ts: WireTimestamp = WireTimestamp.parse_at(buf, b)?
+            let req_id: PortIdentity = PortIdentity.parse_at(buf, b + 10u64)?
+            .PdelayResp(PdelayRespBody {
+                request_receipt_timestamp: ts,
+                requesting_port_identity: req_id,
+            })
+        }
+        .FollowUp => {
+            let ts: WireTimestamp = WireTimestamp.parse_at(buf, b)?
+            .FollowUp(FollowUpBody { precise_origin_timestamp: ts })
+        }
+        .DelayResp => {
+            let ts: WireTimestamp = WireTimestamp.parse_at(buf, b)?
+            let req_id: PortIdentity = PortIdentity.parse_at(buf, b + 10u64)?
+            .DelayResp(DelayRespBody {
+                receive_timestamp: ts,
+                requesting_port_identity: req_id,
+            })
+        }
+        .PdelayRespFollowUp => {
+            let ts: WireTimestamp = WireTimestamp.parse_at(buf, b)?
+            let req_id: PortIdentity = PortIdentity.parse_at(buf, b + 10u64)?
+            .PdelayRespFollowUp(PdelayRespFollowUpBody {
+                response_origin_timestamp: ts,
+                requesting_port_identity: req_id,
+            })
+        }
+        .Announce => {
+            let origin_timestamp: WireTimestamp = WireTimestamp.parse_at(buf, b)?
+            let current_utc_offset: i16 = read_i16_be(buf, b + 10u64)
+            let reserved: u8 = buf[b + 12u64]
+            let grandmaster_priority1: u8 = buf[b + 13u64]
+            let grandmaster_clock_quality: ClockQuality = ClockQuality.parse_at(buf, b + 14u64)?
+            let grandmaster_priority2: u8 = buf[b + 18u64]
+            let grandmaster_identity: ClockIdentity = ClockIdentity.parse_at(buf, b + 19u64)?
+            let steps_removed: u16 = read_u16_be(buf, b + 27u64)
+            let time_source: TimeSource = TimeSource.from_u8(buf[b + 29u64])
+            .Announce(AnnounceBody {
+                origin_timestamp,
+                current_utc_offset,
+                reserved,
+                grandmaster_priority1,
+                grandmaster_clock_quality,
+                grandmaster_priority2,
+                grandmaster_identity,
+                steps_removed,
+                time_source,
+            })
+        }
+        .Signaling => {
+            let target_port_identity: PortIdentity = PortIdentity.parse_at(buf, b)?
+            .Signaling(SignalingBody { target_port_identity })
+        }
+        .Management => {
+            let target_port_identity: PortIdentity = PortIdentity.parse_at(buf, b)?
+            let starting_boundary_hops: u8 = buf[b + 10u64]
+            let boundary_hops: u8 = buf[b + 11u64]
+            let action: ManagementAction = ManagementAction.from_u8(buf[b + 12u64] & 0x0Fu8)
+            let reserved: u8 = buf[b + 13u64]
+            .Management(ManagementBody {
+                target_port_identity,
+                starting_boundary_hops,
+                boundary_hops,
+                action,
+                reserved,
+            })
+        }
+    }
+
+    let tlv_start: u64 = b + body_len
+    let tlv_bytes: [u8] = buf[tlv_start..msg_len]
+    if !tlv_bytes.is_empty() {
+        let _ = validate_tlv_suffix(tlv_bytes)?
+    }
+
+    PtpPacketView {
+        header,
+        body,
+        tlv_bytes,
+        wire_bytes: buf[0u64..msg_len],
+    }
+}
+
+/// Parses a single PTP packet and rejects any trailing bytes beyond `header.message_length`.
+pub fn parse_packet_exact(buf: [u8]) -> PtpPacketView fails { PtpError } {
+    let pkt: PtpPacketView = parse_packet(buf)?
+    if buf.len() != pkt.wire_bytes.len() {
+        fail .TrailingTlvBytes { remaining: buf.len() - pkt.wire_bytes.len() }
+    }
+    pkt
+}
+
+// ---------------------------------------------------------------------------
+// 5. Stream Framing Iterators (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over back-to-back concatenated PTP packets in a byte stream,
+/// using each header's `messageLength` for framing.
+@derive(Copy)
+pub struct PtpPacketIter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+/// Creates a `PtpPacketIter` over concatenated PTP packets in `data`.
+@inline(always)
+pub fn PtpPacketIter.new(data: [u8]) -> PtpPacketIter {
+    PtpPacketIter { data, pos: 0u64 }
+}
+
+/// Returns the current byte offset into the stream.
+@inline(always)
+pub fn PtpPacketIter.offset(it: PtpPacketIter) -> u64 {
+    it.pos
+}
+
+/// Returns the number of unconsumed bytes remaining.
+@inline(always)
+pub fn PtpPacketIter.remaining(it: PtpPacketIter) -> u64 {
+    it.data.len() - it.pos
+}
+
+/// Decodes and returns the next `PtpPacketView`, advancing by `header.message_length`.
+pub fn PtpPacketIter.next(mut it: PtpPacketIter) -> Option<PtpPacketView> fails { PtpError } {
+    if it.pos >= it.data.len() {
+        return .None
+    }
+    let pkt: PtpPacketView = parse_packet(it.data[it.pos..it.data.len()])?
+    it.pos = it.pos + pkt.wire_bytes.len()
+    .Some(pkt)
+}
+
+/// Zero-allocation iterator over `u16 LE` length-prefixed PTP packet streams
+/// `(len: u16_le, packet[len])`.
+@derive(Copy)
+pub struct FramedPtpIter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+/// Creates a `FramedPtpIter` over a `u16 LE` length-prefixed PTP stream.
+@inline(always)
+pub fn FramedPtpIter.new(data: [u8]) -> FramedPtpIter {
+    FramedPtpIter { data, pos: 0u64 }
+}
+
+/// Decodes and returns the next `u16 LE` length-prefixed PTP packet.
+pub fn FramedPtpIter.next(mut it: FramedPtpIter) -> Option<PtpPacketView> fails { PtpError } {
+    let total: u64 = it.data.len()
+    if it.pos >= total {
+        return .None
+    }
+    if total - it.pos < 2u64 {
+        fail .Truncated { needed: 2u64, available: total - it.pos }
+    }
+    let frame_len: u64 = std.bytes.load_u16_le(it.data, it.pos).to_u64()
+    it.pos += 2u64
+    if frame_len == 0u64 || frame_len > total - it.pos {
+        fail .Truncated { needed: frame_len, available: total - it.pos }
+    }
+    let frame: [u8] = it.data[it.pos..it.pos + frame_len]
+    it.pos += frame_len
+    .Some(parse_packet(frame)?)
+}

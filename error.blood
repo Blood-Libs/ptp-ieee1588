@@ -1,0 +1,232 @@
+/// Zero-allocation error taxonomy (`PtpError`), checked arithmetic, and fast
+/// big-endian binary helpers for IEEE 1588-2008 / IEEE 1588-2019 (PTPv2 / PTPv2.1)
+/// and IEEE 802.1AS (gPTP).
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so zero-allocation parsers,
+/// iterators, BMCA comparisons, and `@budget(max_heap_allocs: 0)` callers never
+/// allocate on any path.
+namespace ptp_ieee1588
+
+/// All recoverable wire parsing, validation, and encoding errors for IEEE 1588 / gPTP.
+@derive(Copy, Eq, Show)
+pub enum PtpError {
+    /// Input buffer ended before the required number of bytes was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Caller-supplied destination buffer was too small for the encoded packet or TLV.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Packet header carried a PTP major version other than `2` (PTPv2 / PTPv2.1).
+    UnsupportedVersion { pub major: u8, pub minor: u8 }
+    /// Version major or minor nibble exceeded the 4-bit range `0..=15`.
+    InvalidVersionNibble { pub major: u8, pub minor: u8 }
+    /// 12-bit `sdoId` exceeded `0x0FFF`.
+    InvalidSdoId { pub value: u16 }
+    /// 4-bit `messageType` did not match any of the 10 IEEE 1588-2019 message types.
+    UnknownMessageType { pub raw: u8 }
+    /// Header `messageLength` was smaller than `34 + body_len(messageType)`.
+    InvalidMessageLength { pub declared: u16, pub min_required: u16 }
+    /// 48-bit timestamp seconds exceeded `2^48 - 1` (`0x0000_FFFF_FFFF_FFFF`).
+    InvalidTimestampSeconds { pub seconds: u64 }
+    /// Timestamp nanoseconds field was `>= 1_000_000_000`.
+    InvalidTimestampNanos { pub nanos: u32 }
+    /// `ScaledNs` floating-point input was NaN or exceeded signed Q48.16 range.
+    InvalidScaledNs
+    /// TLV `lengthField` was odd (IEEE 1588-2019 §14.1.1 mandates even octet length).
+    OddTlvLength { pub tlv_type: u16, pub length: u16 }
+    /// TLV `lengthField` extended past the end of the packet TLV suffix.
+    TruncatedTlv { pub tlv_type: u16, pub declared: u16, pub available: u64 }
+    /// Trailing `1..=3` leftover bytes remained in the TLV suffix (too short for a 4B TLV header).
+    TrailingTlvBytes { pub remaining: u64 }
+    /// Typed TLV payload failed length, alignment, or field validation for its `tlvType`.
+    InvalidTlvPayload { pub tlv_type: u16 }
+    /// Management `actionField` exceeded the 4-bit range `0..=15`.
+    InvalidManagementAction { pub raw: u8 }
+    /// Writer operation violated packet open/closed state or invalid writer input.
+    InvalidWriterState
+    /// Encoded PTP message length exceeded the 16-bit `messageLength` maximum (`65535`).
+    MessageLengthOverflow { pub length: u64 }
+    /// Checked integer arithmetic overflowed bounds.
+    IntegerOverflow
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic & Slice Utilities
+// ---------------------------------------------------------------------------
+
+/// Checked `u64` addition failing with `PtpError.IntegerOverflow`.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { PtpError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Checked `u64` multiplication failing with `PtpError.IntegerOverflow`.
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { PtpError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Constant-time-style byte equality check over two slices (zero allocation).
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Copies `src` into `dst[at .. at + src.len()]`. Caller guarantees bounds.
+@inline(always)
+pub fn slice_copy(mut dst: [u8], at: u64, src: [u8]) {
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        dst[at + i] = src[i]
+        i += 1u64
+    }
+}
+
+/// Zero-fills `count` bytes in `dst[at .. at + count]`. Caller guarantees bounds.
+@inline(always)
+pub fn slice_zero(mut dst: [u8], at: u64, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        dst[at + i] = 0u8
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast Big-Endian Wire Load / Store Helpers
+// ---------------------------------------------------------------------------
+
+/// Reads a big-endian 16-bit unsigned integer at `buf[at..at+2]`.
+@inline(always)
+pub fn read_u16_be(buf: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_be(buf, at)
+}
+
+/// Reads a big-endian 16-bit signed integer at `buf[at..at+2]`.
+@inline(always)
+pub fn read_i16_be(buf: [u8], at: u64) -> i16 {
+    std.bytes.load_i16_be(buf, at)
+}
+
+/// Reads a big-endian 24-bit unsigned integer at `buf[at..at+3]`.
+@inline(always)
+pub fn read_u24_be(buf: [u8], at: u64) -> u32 {
+    std.bytes.load_u24_be(buf, at)
+}
+
+/// Reads a big-endian 32-bit unsigned integer at `buf[at..at+4]`.
+@inline(always)
+pub fn read_u32_be(buf: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_be(buf, at)
+}
+
+/// Reads a big-endian 32-bit signed integer at `buf[at..at+4]`.
+@inline(always)
+pub fn read_i32_be(buf: [u8], at: u64) -> i32 {
+    std.bytes.load_i32_be(buf, at)
+}
+
+/// Reads a big-endian 48-bit unsigned integer at `buf[at..at+6]` into `u64`.
+@inline(always)
+pub fn read_u48_be(buf: [u8], at: u64) -> u64 {
+    let hi: u64 = std.bytes.load_u16_be(buf, at).to_u64()
+    let lo: u64 = std.bytes.load_u32_be(buf, at + 2u64).to_u64()
+    (hi << 32u64) | lo
+}
+
+/// Reads a big-endian 64-bit unsigned integer at `buf[at..at+8]`.
+@inline(always)
+pub fn read_u64_be(buf: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_be(buf, at)
+}
+
+/// Reads a big-endian 64-bit signed integer at `buf[at..at+8]`.
+@inline(always)
+pub fn read_i64_be(buf: [u8], at: u64) -> i64 {
+    std.bytes.load_i64_be(buf, at)
+}
+
+/// Stores a big-endian 16-bit unsigned integer at `dst[at..at+2]`.
+@inline(always)
+pub fn store_u16_be(mut dst: [u8], at: u64, v: u16) {
+    dst[at] = ((v >> 8u16) & 0xFFu16).to_u8()
+    dst[at + 1u64] = (v & 0xFFu16).to_u8()
+}
+
+/// Stores a big-endian 16-bit signed integer at `dst[at..at+2]`.
+@inline(always)
+pub fn store_i16_be(mut dst: [u8], at: u64, v: i16) {
+    store_u16_be(mut dst, at, v.to_u16())
+}
+
+/// Stores a big-endian 24-bit unsigned integer (low 24 bits of `v`) at `dst[at..at+3]`.
+@inline(always)
+pub fn store_u24_be(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 2u64] = (v & 0xFFu32).to_u8()
+}
+
+/// Stores a big-endian 32-bit unsigned integer at `dst[at..at+4]`.
+@inline(always)
+pub fn store_u32_be(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = ((v >> 24u32) & 0xFFu32).to_u8()
+    dst[at + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+/// Stores a big-endian 32-bit signed integer at `dst[at..at+4]`.
+@inline(always)
+pub fn store_i32_be(mut dst: [u8], at: u64, v: i32) {
+    store_u32_be(mut dst, at, v.to_u32())
+}
+
+/// Stores a big-endian 48-bit unsigned integer (low 48 bits of `v`) at `dst[at..at+6]`.
+@inline(always)
+pub fn store_u48_be(mut dst: [u8], at: u64, v: u64) {
+    dst[at] = ((v >> 40u64) & 0xFFu64).to_u8()
+    dst[at + 1u64] = ((v >> 32u64) & 0xFFu64).to_u8()
+    dst[at + 2u64] = ((v >> 24u64) & 0xFFu64).to_u8()
+    dst[at + 3u64] = ((v >> 16u64) & 0xFFu64).to_u8()
+    dst[at + 4u64] = ((v >> 8u64) & 0xFFu64).to_u8()
+    dst[at + 5u64] = (v & 0xFFu64).to_u8()
+}
+
+/// Stores a big-endian 64-bit unsigned integer at `dst[at..at+8]`.
+@inline(always)
+pub fn store_u64_be(mut dst: [u8], at: u64, v: u64) {
+    dst[at] = ((v >> 56u64) & 0xFFu64).to_u8()
+    dst[at + 1u64] = ((v >> 48u64) & 0xFFu64).to_u8()
+    dst[at + 2u64] = ((v >> 40u64) & 0xFFu64).to_u8()
+    dst[at + 3u64] = ((v >> 32u64) & 0xFFu64).to_u8()
+    dst[at + 4u64] = ((v >> 24u64) & 0xFFu64).to_u8()
+    dst[at + 5u64] = ((v >> 16u64) & 0xFFu64).to_u8()
+    dst[at + 6u64] = ((v >> 8u64) & 0xFFu64).to_u8()
+    dst[at + 7u64] = (v & 0xFFu64).to_u8()
+}
+
+/// Stores a big-endian 64-bit signed integer at `dst[at..at+8]`.
+@inline(always)
+pub fn store_i64_be(mut dst: [u8], at: u64, v: i64) {
+    store_u64_be(mut dst, at, v.to_u64())
+}

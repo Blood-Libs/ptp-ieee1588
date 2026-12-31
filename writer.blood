@@ -1,0 +1,923 @@
+/// Canonical IEEE 1588-2008 / IEEE 1588-2019 (PTPv2 / PTPv2.1) & IEEE 802.1AS (gPTP)
+/// wire encoders:
+/// - `SlicePtpWriter`: `@derive(Copy)` zero-allocation writer directly into caller-owned
+///   `mut [u8]`, with automatic `message_length` backpatching in `finish_packet` after
+///   appending any combination of TLVs.
+/// - `PtpWriter`: growable owned writer backed by `std.bytes.Bytes` with identical semantics.
+///
+/// All serialized packets are strictly wire-compatible with IEEE 1588-2019 and Rust
+/// `statime-wire-ptp` / `statime`.
+namespace ptp_ieee1588
+
+// ---------------------------------------------------------------------------
+// Shared Header & Body Validation + Serialization Primitives
+// ---------------------------------------------------------------------------
+
+priv fn validate_header_for_write(h: PtpHeader) fails { PtpError } {
+    if h.sdo_id.value > MAX_SDO_ID {
+        fail .InvalidSdoId { value: h.sdo_id.value }
+    }
+    if h.version.major >= 16u8 || h.version.minor >= 16u8 {
+        fail .InvalidVersionNibble { major: h.version.major, minor: h.version.minor }
+    }
+    if h.version.major != PTP_VERSION_MAJOR_V2 {
+        fail .UnsupportedVersion { major: h.version.major, minor: h.version.minor }
+    }
+}
+
+priv fn validate_body_for_write(body: PtpBody) fails { PtpError } {
+    match body {
+        .Sync(b) => { let _ = WireTimestamp.new(b.origin_timestamp.seconds, b.origin_timestamp.nanos)? }
+        .DelayReq(b) => { let _ = WireTimestamp.new(b.origin_timestamp.seconds, b.origin_timestamp.nanos)? }
+        .PdelayReq(b) => { let _ = WireTimestamp.new(b.origin_timestamp.seconds, b.origin_timestamp.nanos)? }
+        .PdelayResp(b) => {
+            let _ = WireTimestamp.new(b.request_receipt_timestamp.seconds, b.request_receipt_timestamp.nanos)?
+        }
+        .FollowUp(b) => {
+            let _ = WireTimestamp.new(b.precise_origin_timestamp.seconds, b.precise_origin_timestamp.nanos)?
+        }
+        .DelayResp(b) => {
+            let _ = WireTimestamp.new(b.receive_timestamp.seconds, b.receive_timestamp.nanos)?
+        }
+        .PdelayRespFollowUp(b) => {
+            let _ = WireTimestamp.new(b.response_origin_timestamp.seconds, b.response_origin_timestamp.nanos)?
+        }
+        .Announce(b) => {
+            let _ = WireTimestamp.new(b.origin_timestamp.seconds, b.origin_timestamp.nanos)?
+        }
+        .Signaling(_) => ()
+        .Management(_) => ()
+    }
+}
+
+@inline(always)
+priv fn slice_reserve(dst_len: u64, pos: u64, need: u64) -> u64 fails { PtpError } {
+    let end: u64 = checked_add_u64(pos, need)?
+    if end > dst_len {
+        fail .BufferTooSmall { needed: end, available: dst_len }
+    }
+    end
+}
+
+priv fn write_header_slice(
+    mut dst: [u8],
+    at: u64,
+    h: PtpHeader,
+    msg_type: MessageType,
+    msg_len: u16,
+) fails { PtpError } {
+    let _ = slice_reserve(dst.len(), at, PTP_HEADER_LEN)?
+    dst[at] = (h.sdo_id.major() << 4u8) | (msg_type.to_u8() & 0x0Fu8)
+    dst[at + 1u64] = h.version.to_byte()
+    store_u16_be(mut dst, at + 2u64, msg_len)
+    dst[at + 4u64] = h.domain_number
+    dst[at + 5u64] = h.sdo_id.minor()
+    store_u16_be(mut dst, at + 6u64, h.flags.raw)
+    store_i64_be(mut dst, at + 8u64, h.correction_field.raw)
+    store_u32_be(mut dst, at + 16u64, h.message_type_specific)
+    h.source_port_identity.write_slice(mut dst, at + 20u64)?
+    store_u16_be(mut dst, at + 30u64, h.sequence_id)
+    dst[at + 32u64] = h.control_field
+    dst[at + 33u64] = h.log_message_interval.to_u8()
+}
+
+priv fn write_body_slice(mut dst: [u8], at: u64, body: PtpBody) -> u64 fails { PtpError } {
+    let blen: u64 = body.wire_len()
+    let _ = slice_reserve(dst.len(), at, blen)?
+    match body {
+        .Sync(b) => {
+            b.origin_timestamp.write_slice(mut dst, at)?
+        }
+        .DelayReq(b) => {
+            b.origin_timestamp.write_slice(mut dst, at)?
+        }
+        .PdelayReq(b) => {
+            b.origin_timestamp.write_slice(mut dst, at)?
+            slice_zero(mut dst, at + 10u64, 10u64)
+        }
+        .PdelayResp(b) => {
+            b.request_receipt_timestamp.write_slice(mut dst, at)?
+            b.requesting_port_identity.write_slice(mut dst, at + 10u64)?
+        }
+        .FollowUp(b) => {
+            b.precise_origin_timestamp.write_slice(mut dst, at)?
+        }
+        .DelayResp(b) => {
+            b.receive_timestamp.write_slice(mut dst, at)?
+            b.requesting_port_identity.write_slice(mut dst, at + 10u64)?
+        }
+        .PdelayRespFollowUp(b) => {
+            b.response_origin_timestamp.write_slice(mut dst, at)?
+            b.requesting_port_identity.write_slice(mut dst, at + 10u64)?
+        }
+        .Announce(b) => {
+            b.origin_timestamp.write_slice(mut dst, at)?
+            store_i16_be(mut dst, at + 10u64, b.current_utc_offset)
+            dst[at + 12u64] = b.reserved
+            dst[at + 13u64] = b.grandmaster_priority1
+            b.grandmaster_clock_quality.write_slice(mut dst, at + 14u64)?
+            dst[at + 18u64] = b.grandmaster_priority2
+            b.grandmaster_identity.write_slice(mut dst, at + 19u64)?
+            store_u16_be(mut dst, at + 27u64, b.steps_removed)
+            dst[at + 29u64] = b.time_source.to_u8()
+        }
+        .Signaling(b) => {
+            b.target_port_identity.write_slice(mut dst, at)?
+        }
+        .Management(b) => {
+            b.target_port_identity.write_slice(mut dst, at)?
+            dst[at + 10u64] = b.starting_boundary_hops
+            dst[at + 11u64] = b.boundary_hops
+            dst[at + 12u64] = b.action.to_u8() & 0x0Fu8
+            dst[at + 13u64] = b.reserved
+        }
+    }
+    blen
+}
+
+priv fn push_header_bytes(
+    mut out: std.bytes.Bytes,
+    h: PtpHeader,
+    msg_type: MessageType,
+    msg_len: u16,
+) {
+    out.push_byte((h.sdo_id.major() << 4u8) | (msg_type.to_u8() & 0x0Fu8))
+    out.push_byte(h.version.to_byte())
+    out.push_u16_be(msg_len)
+    out.push_byte(h.domain_number)
+    out.push_byte(h.sdo_id.minor())
+    out.push_u16_be(h.flags.raw)
+    h.correction_field.push_bytes(mut out)
+    out.push_u32_be(h.message_type_specific)
+    h.source_port_identity.push_bytes(mut out)
+    out.push_u16_be(h.sequence_id)
+    out.push_byte(h.control_field)
+    out.push_byte(h.log_message_interval.to_u8())
+}
+
+priv fn push_body_bytes(mut out: std.bytes.Bytes, body: PtpBody) fails { PtpError } {
+    match body {
+        .Sync(b) => { b.origin_timestamp.push_bytes(mut out)? }
+        .DelayReq(b) => { b.origin_timestamp.push_bytes(mut out)? }
+        .PdelayReq(b) => {
+            b.origin_timestamp.push_bytes(mut out)?
+            let i: u64 = 0u64
+            while i < 10u64 {
+                out.push_byte(0u8)
+                i += 1u64
+            }
+        }
+        .PdelayResp(b) => {
+            b.request_receipt_timestamp.push_bytes(mut out)?
+            b.requesting_port_identity.push_bytes(mut out)
+        }
+        .FollowUp(b) => { b.precise_origin_timestamp.push_bytes(mut out)? }
+        .DelayResp(b) => {
+            b.receive_timestamp.push_bytes(mut out)?
+            b.requesting_port_identity.push_bytes(mut out)
+        }
+        .PdelayRespFollowUp(b) => {
+            b.response_origin_timestamp.push_bytes(mut out)?
+            b.requesting_port_identity.push_bytes(mut out)
+        }
+        .Announce(b) => {
+            b.origin_timestamp.push_bytes(mut out)?
+            out.push_u16_be(b.current_utc_offset.to_u16())
+            out.push_byte(b.reserved)
+            out.push_byte(b.grandmaster_priority1)
+            b.grandmaster_clock_quality.push_bytes(mut out)
+            out.push_byte(b.grandmaster_priority2)
+            b.grandmaster_identity.push_bytes(mut out)
+            out.push_u16_be(b.steps_removed)
+            out.push_byte(b.time_source.to_u8())
+        }
+        .Signaling(b) => {
+            b.target_port_identity.push_bytes(mut out)
+        }
+        .Management(b) => {
+            b.target_port_identity.push_bytes(mut out)
+            out.push_byte(b.starting_boundary_hops)
+            out.push_byte(b.boundary_hops)
+            out.push_byte(b.action.to_u8() & 0x0Fu8)
+            out.push_byte(b.reserved)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. SlicePtpWriter — @derive(Copy) Zero-Alloc Writer Over mut [u8]
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` canonical IEEE 1588-2008 / 2019 PTP wire writer
+/// writing directly into caller-owned `mut [u8]`.
+///
+/// Call `begin_packet` (or a typed `begin_*`), append zero or more TLVs via `push_*_tlv`,
+/// then call `finish_packet` to automatically backpatch `header.message_length`.
+@derive(Copy, Eq, Show)
+pub struct SlicePtpWriter {
+    priv pos: u64
+    priv pkt_open: bool
+    priv pkt_start: u64
+}
+
+/// Creates a new `SlicePtpWriter` positioned at offset `0`.
+@inline(always)
+pub fn SlicePtpWriter.new() -> SlicePtpWriter {
+    SlicePtpWriter { pos: 0u64, pkt_open: false, pkt_start: 0u64 }
+}
+
+/// Creates a `SlicePtpWriter` starting at byte offset `start`.
+@inline(always)
+pub fn SlicePtpWriter.at(start: u64) -> SlicePtpWriter {
+    SlicePtpWriter { pos: start, pkt_open: false, pkt_start: start }
+}
+
+/// Returns the current write cursor offset in bytes.
+@inline(always)
+pub fn SlicePtpWriter.position(w: SlicePtpWriter) -> u64 {
+    w.pos
+}
+
+/// Returns `true` if a packet is currently open (between `begin_*` and `finish_packet`).
+@inline(always)
+pub fn SlicePtpWriter.is_packet_open(w: SlicePtpWriter) -> bool {
+    w.pkt_open
+}
+
+/// Resets the cursor back to offset `0` with no open packet.
+@inline(always)
+pub fn SlicePtpWriter.reset(mut w: SlicePtpWriter) {
+    w.pos = 0u64
+    w.pkt_open = false
+    w.pkt_start = 0u64
+}
+
+/// Begins a PTP packet of any type (`header` + `body`) in `dst[w.pos..]`.
+///
+/// The `messageType` is taken from `body` and `messageLength` is provisionally set to
+/// `34 + body.wire_len()`, then backpatched by `finish_packet`.
+pub fn SlicePtpWriter.begin_packet(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+    header: PtpHeader,
+    body: PtpBody,
+) fails { PtpError } {
+    if w.pkt_open {
+        fail .InvalidWriterState
+    }
+    validate_header_for_write(header)?
+    validate_body_for_write(body)?
+    let msg_type: MessageType = body.message_type()
+    let total_base: u64 = PTP_HEADER_LEN + body.wire_len()
+    let _ = slice_reserve(dst.len(), w.pos, total_base)?
+
+    let start: u64 = w.pos
+    write_header_slice(mut dst, start, header, msg_type, total_base.to_u16())?
+    let written_body: u64 = write_body_slice(mut dst, start + PTP_HEADER_LEN, body)?
+    w.pkt_start = start
+    w.pos = start + PTP_HEADER_LEN + written_body
+    w.pkt_open = true
+}
+
+/// Closes the currently open packet, validates `len <= 65535`, backpatches
+/// `header.message_length` at `dst[pkt_start + 2 .. pkt_start + 4]`, and returns
+/// the finalized packet byte length.
+pub fn SlicePtpWriter.finish_packet(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+) -> u64 fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let pkt_len: u64 = w.pos - w.pkt_start
+    if pkt_len > 65535u64 {
+        fail .MessageLengthOverflow { length: pkt_len }
+    }
+    if w.pkt_start + 4u64 > dst.len() {
+        fail .BufferTooSmall { needed: w.pkt_start + 4u64, available: dst.len() }
+    }
+    store_u16_be(mut dst, w.pkt_start + 2u64, pkt_len.to_u16())
+    w.pkt_open = false
+    pkt_len
+}
+
+/// Convenience one-shot packet write (header + body, no TLVs), returning packet byte length.
+pub fn SlicePtpWriter.write_packet(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+    header: PtpHeader,
+    body: PtpBody,
+) -> u64 fails { PtpError } {
+    w.begin_packet(mut dst, header, body)?
+    w.finish_packet(mut dst)?
+}
+
+/// Appends a raw TLV `(tlv_type, value)` to the open packet.
+/// Enforces even `value.len()` and `value.len() <= 65534`.
+pub fn SlicePtpWriter.push_raw_tlv(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+    tlv_type: u16,
+    value: [u8],
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let vlen: u64 = value.len()
+    if (vlen & 1u64) != 0u64 {
+        fail .OddTlvLength { tlv_type, length: vlen.to_u16() }
+    }
+    if vlen > 65534u64 {
+        fail .MessageLengthOverflow { length: vlen }
+    }
+    let need: u64 = 4u64 + vlen
+    let end: u64 = slice_reserve(dst.len(), w.pos, need)?
+    if end - w.pkt_start > 65535u64 {
+        fail .MessageLengthOverflow { length: end - w.pkt_start }
+    }
+    store_u16_be(mut dst, w.pos, tlv_type)
+    store_u16_be(mut dst, w.pos + 2u64, vlen.to_u16())
+    slice_copy(mut dst, w.pos + 4u64, value)
+    w.pos = end
+}
+
+/// Appends a `MANAGEMENT` TLV (`0x0001`): `management_id` + even-length `data`.
+pub fn SlicePtpWriter.push_management_tlv(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+    management_id: u16,
+    data: [u8],
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let vlen: u64 = checked_add_u64(2u64, data.len())?
+    if (vlen & 1u64) != 0u64 {
+        fail .OddTlvLength { tlv_type: TLV_MANAGEMENT, length: vlen.to_u16() }
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 4u64 + vlen)?
+    if end - w.pkt_start > 65535u64 {
+        fail .MessageLengthOverflow { length: end - w.pkt_start }
+    }
+    store_u16_be(mut dst, w.pos, TLV_MANAGEMENT)
+    store_u16_be(mut dst, w.pos + 2u64, vlen.to_u16())
+    store_u16_be(mut dst, w.pos + 4u64, management_id)
+    slice_copy(mut dst, w.pos + 6u64, data)
+    w.pos = end
+}
+
+/// Appends an `ORGANIZATION_EXTENSION` TLV (`0x0003` / `0x4000` / `0x8000`).
+pub fn SlicePtpWriter.push_organization_extension_tlv(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+    tlv_type: u16,
+    oui: [u8; 3],
+    sub_type: u32,
+    data: [u8],
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let vlen: u64 = checked_add_u64(6u64, data.len())?
+    if (vlen & 1u64) != 0u64 {
+        fail .OddTlvLength { tlv_type, length: vlen.to_u16() }
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 4u64 + vlen)?
+    if end - w.pkt_start > 65535u64 {
+        fail .MessageLengthOverflow { length: end - w.pkt_start }
+    }
+    store_u16_be(mut dst, w.pos, tlv_type)
+    store_u16_be(mut dst, w.pos + 2u64, vlen.to_u16())
+    dst[w.pos + 4u64] = oui[0u64]
+    dst[w.pos + 5u64] = oui[1u64]
+    dst[w.pos + 6u64] = oui[2u64]
+    store_u24_be(mut dst, w.pos + 7u64, sub_type)
+    slice_copy(mut dst, w.pos + 10u64, data)
+    w.pos = end
+}
+
+/// Appends an IEEE 802.1AS gPTP `Follow_Up` Information TLV
+/// (`tlvType = 0x0003`, `lengthField = 28`, `OUI = 00-80-C2`, `subType = 0x000001`).
+pub fn SlicePtpWriter.push_gptp_follow_up_info_tlv(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+    info: GptpFollowUpInfoTlv,
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 32u64)?
+    if end - w.pkt_start > 65535u64 {
+        fail .MessageLengthOverflow { length: end - w.pkt_start }
+    }
+    let at: u64 = w.pos
+    store_u16_be(mut dst, at, TLV_ORGANIZATION_EXTENSION)
+    store_u16_be(mut dst, at + 2u64, 28u16)
+    dst[at + 4u64] = 0x00u8
+    dst[at + 5u64] = 0x80u8
+    dst[at + 6u64] = 0xC2u8
+    store_u24_be(mut dst, at + 7u64, GPTP_FOLLOW_UP_INFO_SUBTYPE)
+    store_i32_be(mut dst, at + 10u64, info.cumulative_scaled_rate_offset)
+    store_u16_be(mut dst, at + 14u64, info.gm_time_base_indicator)
+    store_i16_be(mut dst, at + 16u64, info.last_gm_phase_change.nanoseconds_msb)
+    store_u64_be(mut dst, at + 18u64, info.last_gm_phase_change.nanoseconds_lsb)
+    store_u16_be(mut dst, at + 26u64, info.last_gm_phase_change.fractional_nanoseconds)
+    store_i32_be(mut dst, at + 28u64, info.scaled_last_gm_freq_change)
+    w.pos = end
+}
+
+/// Appends a `REQUEST_UNICAST_TRANSMISSION` TLV (`0x0004`, 10 bytes total).
+pub fn SlicePtpWriter.push_request_unicast_tlv(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+    req: RequestUnicastTransmissionTlv,
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 10u64)?
+    if end - w.pkt_start > 65535u64 {
+        fail .MessageLengthOverflow { length: end - w.pkt_start }
+    }
+    let at: u64 = w.pos
+    store_u16_be(mut dst, at, TLV_REQUEST_UNICAST_TRANSMISSION)
+    store_u16_be(mut dst, at + 2u64, 6u16)
+    dst[at + 4u64] = (req.message_type.to_u8() << 4u8) | (req.reserved & 0x0Fu8)
+    dst[at + 5u64] = req.log_inter_message_period.to_u8()
+    store_u32_be(mut dst, at + 6u64, req.duration_field)
+    w.pos = end
+}
+
+/// Appends a `GRANT_UNICAST_TRANSMISSION` TLV (`0x0005`, 12 bytes total).
+pub fn SlicePtpWriter.push_grant_unicast_tlv(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+    grant: GrantUnicastTransmissionTlv,
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 12u64)?
+    if end - w.pkt_start > 65535u64 {
+        fail .MessageLengthOverflow { length: end - w.pkt_start }
+    }
+    let at: u64 = w.pos
+    store_u16_be(mut dst, at, TLV_GRANT_UNICAST_TRANSMISSION)
+    store_u16_be(mut dst, at + 2u64, 8u16)
+    dst[at + 4u64] = (grant.message_type.to_u8() << 4u8) | (grant.reserved0 & 0x0Fu8)
+    dst[at + 5u64] = grant.log_inter_message_period.to_u8()
+    store_u32_be(mut dst, at + 6u64, grant.duration_field)
+    dst[at + 10u64] = grant.reserved1
+    dst[at + 11u64] = if grant.renewal_invited { 1u8 } else { 0u8 }
+    w.pos = end
+}
+
+/// Appends a `CANCEL_UNICAST_TRANSMISSION` TLV (`0x0006`, 6 bytes total).
+pub fn SlicePtpWriter.push_cancel_unicast_tlv(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+    cancel: CancelUnicastTransmissionTlv,
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 6u64)?
+    if end - w.pkt_start > 65535u64 {
+        fail .MessageLengthOverflow { length: end - w.pkt_start }
+    }
+    let at: u64 = w.pos
+    store_u16_be(mut dst, at, TLV_CANCEL_UNICAST_TRANSMISSION)
+    store_u16_be(mut dst, at + 2u64, 2u16)
+    dst[at + 4u64] = (cancel.message_type.to_u8() << 4u8) | (cancel.flags & 0x0Fu8)
+    dst[at + 5u64] = cancel.reserved
+    w.pos = end
+}
+
+/// Appends an `ACKNOWLEDGE_CANCEL_UNICAST_TRANSMISSION` TLV (`0x0007`, 6 bytes total).
+pub fn SlicePtpWriter.push_ack_cancel_unicast_tlv(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+    ack: AcknowledgeCancelUnicastTransmissionTlv,
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 6u64)?
+    if end - w.pkt_start > 65535u64 {
+        fail .MessageLengthOverflow { length: end - w.pkt_start }
+    }
+    let at: u64 = w.pos
+    store_u16_be(mut dst, at, TLV_ACKNOWLEDGE_CANCEL_UNICAST_TRANSMISSION)
+    store_u16_be(mut dst, at + 2u64, 2u16)
+    dst[at + 4u64] = (ack.message_type.to_u8() << 4u8) | (ack.flags & 0x0Fu8)
+    dst[at + 5u64] = ack.reserved
+    w.pos = end
+}
+
+/// Appends a `PATH_TRACE` TLV (`0x0008`) containing `clocks` (`8 * clocks.len()` value bytes).
+pub fn SlicePtpWriter.push_path_trace_tlv(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+    clocks: [ClockIdentity],
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let vlen: u64 = checked_mul_u64(clocks.len(), 8u64)?
+    if vlen > 65534u64 {
+        fail .MessageLengthOverflow { length: vlen }
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 4u64 + vlen)?
+    if end - w.pkt_start > 65535u64 {
+        fail .MessageLengthOverflow { length: end - w.pkt_start }
+    }
+    let at: u64 = w.pos
+    store_u16_be(mut dst, at, TLV_PATH_TRACE)
+    store_u16_be(mut dst, at + 2u64, vlen.to_u16())
+    let i: u64 = 0u64
+    let cur: u64 = at + 4u64
+    while i < clocks.len() {
+        clocks[i].write_slice(mut dst, cur)?
+        cur += 8u64
+        i += 1u64
+    }
+    w.pos = end
+}
+
+/// Appends an `ALTERNATE_TIME_OFFSET_INDICATOR` TLV (`0x0009`), automatically padding the
+/// trailing PTPText to an even octet boundary per IEEE 1588-2019 §16.3.3.
+pub fn SlicePtpWriter.push_alternate_time_offset_tlv(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+    key_field: u8,
+    current_offset: i32,
+    jump_seconds: i32,
+    time_of_next_jump: u64,
+    display_name: [u8],
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    if time_of_next_jump > MAX_TIMESTAMP_SECONDS || display_name.len() > 255u64 {
+        fail .InvalidTlvPayload { tlv_type: TLV_ALTERNATE_TIME_OFFSET_INDICATOR }
+    }
+    let raw_vlen: u64 = 16u64 + display_name.len()
+    let pad: u64 = raw_vlen & 1u64
+    let vlen: u64 = raw_vlen + pad
+    let end: u64 = slice_reserve(dst.len(), w.pos, 4u64 + vlen)?
+    if end - w.pkt_start > 65535u64 {
+        fail .MessageLengthOverflow { length: end - w.pkt_start }
+    }
+    let at: u64 = w.pos
+    store_u16_be(mut dst, at, TLV_ALTERNATE_TIME_OFFSET_INDICATOR)
+    store_u16_be(mut dst, at + 2u64, vlen.to_u16())
+    dst[at + 4u64] = key_field
+    store_i32_be(mut dst, at + 5u64, current_offset)
+    store_i32_be(mut dst, at + 9u64, jump_seconds)
+    store_u48_be(mut dst, at + 13u64, time_of_next_jump)
+    dst[at + 19u64] = display_name.len().to_u8()
+    slice_copy(mut dst, at + 20u64, display_name)
+    if pad == 1u64 {
+        dst[at + 20u64 + display_name.len()] = 0u8
+    }
+    w.pos = end
+}
+
+/// Appends a zero-filled `PAD` TLV (`0x8008`) of even payload length `pad_len`.
+pub fn SlicePtpWriter.push_pad_tlv(
+    mut w: SlicePtpWriter,
+    mut dst: [u8],
+    pad_len: u16,
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    if (pad_len & 1u16) != 0u16 {
+        fail .OddTlvLength { tlv_type: TLV_PAD, length: pad_len }
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 4u64 + pad_len.to_u64())?
+    if end - w.pkt_start > 65535u64 {
+        fail .MessageLengthOverflow { length: end - w.pkt_start }
+    }
+    let at: u64 = w.pos
+    store_u16_be(mut dst, at, TLV_PAD)
+    store_u16_be(mut dst, at + 2u64, pad_len)
+    slice_zero(mut dst, at + 4u64, pad_len.to_u64())
+    w.pos = end
+}
+
+// ---------------------------------------------------------------------------
+// 2. PtpWriter — Owned Growable Writer Over std.bytes.Bytes
+// ---------------------------------------------------------------------------
+
+/// Owned growable canonical PTP wire writer backed by `std.bytes.Bytes`, with
+/// automatic `message_length` backpatching in `finish_packet`.
+pub struct PtpWriter {
+    priv buf: std.bytes.Bytes
+    priv pkt_open: bool
+    priv pkt_start: u64
+}
+
+/// Creates a new empty `PtpWriter`.
+pub fn PtpWriter.new() -> PtpWriter {
+    PtpWriter { buf: std.bytes.Bytes.new(), pkt_open: false, pkt_start: 0u64 }
+}
+
+/// Creates a `PtpWriter` with preallocated byte capacity.
+pub fn PtpWriter.with_capacity(cap: u64) -> PtpWriter {
+    PtpWriter { buf: std.bytes.Bytes.with_capacity(cap), pkt_open: false, pkt_start: 0u64 }
+}
+
+/// Returns total written bytes so far.
+@inline(always)
+pub fn PtpWriter.len(w: PtpWriter) -> u64 {
+    w.buf.len()
+}
+
+/// Returns `true` when zero bytes have been written.
+@inline(always)
+pub fn PtpWriter.is_empty(w: PtpWriter) -> bool {
+    w.buf.is_empty()
+}
+
+/// Borrows the accumulated bytes as `[u8]`.
+@inline(always)
+pub fn PtpWriter.view_of(w: PtpWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Clears all buffered bytes and resets packet state.
+pub fn PtpWriter.clear(mut w: PtpWriter) {
+    w.buf.clear()
+    w.pkt_open = false
+    w.pkt_start = 0u64
+}
+
+/// Consumes `w` and returns its owned `Vec<u8>`. Fails if a packet is still open.
+pub fn PtpWriter.into_vec(move w: PtpWriter) -> Vec<u8> fails { PtpError } {
+    if w.pkt_open {
+        fail .InvalidWriterState
+    }
+    w.buf.into_vec()
+}
+
+/// Begins a new PTP packet (`header` + `body`).
+pub fn PtpWriter.begin_packet(
+    mut w: PtpWriter,
+    header: PtpHeader,
+    body: PtpBody,
+) fails { PtpError } {
+    if w.pkt_open {
+        fail .InvalidWriterState
+    }
+    validate_header_for_write(header)?
+    validate_body_for_write(body)?
+    let start: u64 = w.buf.len()
+    let msg_type: MessageType = body.message_type()
+    let base_len: u16 = (PTP_HEADER_LEN + body.wire_len()).to_u16()
+    push_header_bytes(mut w.buf, header, msg_type, base_len)
+    push_body_bytes(mut w.buf, body)?
+    w.pkt_start = start
+    w.pkt_open = true
+}
+
+/// Closes the open packet, backpatches `message_length`, and returns packet byte length.
+pub fn PtpWriter.finish_packet(mut w: PtpWriter) -> u64 fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let pkt_len: u64 = w.buf.len() - w.pkt_start
+    if pkt_len > 65535u64 {
+        fail .MessageLengthOverflow { length: pkt_len }
+    }
+    w.buf.put_u16_be(w.pkt_start + 2u64, pkt_len.to_u16())
+    w.pkt_open = false
+    pkt_len
+}
+
+/// Convenience one-shot packet write (no TLVs).
+pub fn PtpWriter.write_packet(
+    mut w: PtpWriter,
+    header: PtpHeader,
+    body: PtpBody,
+) -> u64 fails { PtpError } {
+    w.begin_packet(header, body)?
+    w.finish_packet()?
+}
+
+/// Appends a raw TLV `(tlv_type, value)` to the open packet.
+pub fn PtpWriter.push_raw_tlv(
+    mut w: PtpWriter,
+    tlv_type: u16,
+    value: [u8],
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let vlen: u64 = value.len()
+    if (vlen & 1u64) != 0u64 {
+        fail .OddTlvLength { tlv_type, length: vlen.to_u16() }
+    }
+    if vlen > 65534u64 || (w.buf.len() - w.pkt_start) + 4u64 + vlen > 65535u64 {
+        fail .MessageLengthOverflow { length: (w.buf.len() - w.pkt_start) + 4u64 + vlen }
+    }
+    w.buf.push_u16_be(tlv_type)
+    w.buf.push_u16_be(vlen.to_u16())
+    w.buf.push_bytes(value)
+}
+
+/// Appends an IEEE 802.1AS gPTP `Follow_Up` Information TLV to the open packet.
+pub fn PtpWriter.push_gptp_follow_up_info_tlv(
+    mut w: PtpWriter,
+    info: GptpFollowUpInfoTlv,
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    if (w.buf.len() - w.pkt_start) + 32u64 > 65535u64 {
+        fail .MessageLengthOverflow { length: (w.buf.len() - w.pkt_start) + 32u64 }
+    }
+    w.buf.push_u16_be(TLV_ORGANIZATION_EXTENSION)
+    w.buf.push_u16_be(28u16)
+    w.buf.push_byte(0x00u8)
+    w.buf.push_byte(0x80u8)
+    w.buf.push_byte(0xC2u8)
+    w.buf.push_u24_be(GPTP_FOLLOW_UP_INFO_SUBTYPE)
+    w.buf.push_u32_be(info.cumulative_scaled_rate_offset.to_u32())
+    w.buf.push_u16_be(info.gm_time_base_indicator)
+    w.buf.push_u16_be(info.last_gm_phase_change.nanoseconds_msb.to_u16())
+    w.buf.push_u64_be(info.last_gm_phase_change.nanoseconds_lsb)
+    w.buf.push_u16_be(info.last_gm_phase_change.fractional_nanoseconds)
+    w.buf.push_u32_be(info.scaled_last_gm_freq_change.to_u32())
+}
+
+/// Appends a `PATH_TRACE` TLV (`0x0008`) to the open packet.
+pub fn PtpWriter.push_path_trace_tlv(
+    mut w: PtpWriter,
+    clocks: [ClockIdentity],
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let vlen: u64 = checked_mul_u64(clocks.len(), 8u64)?
+    if vlen > 65534u64 || (w.buf.len() - w.pkt_start) + 4u64 + vlen > 65535u64 {
+        fail .MessageLengthOverflow { length: (w.buf.len() - w.pkt_start) + 4u64 + vlen }
+    }
+    w.buf.push_u16_be(TLV_PATH_TRACE)
+    w.buf.push_u16_be(vlen.to_u16())
+    let i: u64 = 0u64
+    while i < clocks.len() {
+        clocks[i].push_bytes(mut w.buf)
+        i += 1u64
+    }
+}
+
+/// Appends a `MANAGEMENT` TLV (`0x0001`) to the open packet.
+pub fn PtpWriter.push_management_tlv(
+    mut w: PtpWriter,
+    management_id: u16,
+    data: [u8],
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    let vlen: u64 = checked_add_u64(2u64, data.len())?
+    if (vlen & 1u64) != 0u64 {
+        fail .OddTlvLength { tlv_type: TLV_MANAGEMENT, length: vlen.to_u16() }
+    }
+    if (w.buf.len() - w.pkt_start) + 4u64 + vlen > 65535u64 {
+        fail .MessageLengthOverflow { length: (w.buf.len() - w.pkt_start) + 4u64 + vlen }
+    }
+    w.buf.push_u16_be(TLV_MANAGEMENT)
+    w.buf.push_u16_be(vlen.to_u16())
+    w.buf.push_u16_be(management_id)
+    w.buf.push_bytes(data)
+}
+
+/// Appends a `REQUEST_UNICAST_TRANSMISSION` TLV (`0x0004`) to the open packet.
+pub fn PtpWriter.push_request_unicast_tlv(
+    mut w: PtpWriter,
+    req: RequestUnicastTransmissionTlv,
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    if (w.buf.len() - w.pkt_start) + 10u64 > 65535u64 {
+        fail .MessageLengthOverflow { length: (w.buf.len() - w.pkt_start) + 10u64 }
+    }
+    w.buf.push_u16_be(TLV_REQUEST_UNICAST_TRANSMISSION)
+    w.buf.push_u16_be(6u16)
+    w.buf.push_byte((req.message_type.to_u8() << 4u8) | (req.reserved & 0x0Fu8))
+    w.buf.push_byte(req.log_inter_message_period.to_u8())
+    w.buf.push_u32_be(req.duration_field)
+}
+
+/// Appends a `GRANT_UNICAST_TRANSMISSION` TLV (`0x0005`) to the open packet.
+pub fn PtpWriter.push_grant_unicast_tlv(
+    mut w: PtpWriter,
+    grant: GrantUnicastTransmissionTlv,
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    if (w.buf.len() - w.pkt_start) + 12u64 > 65535u64 {
+        fail .MessageLengthOverflow { length: (w.buf.len() - w.pkt_start) + 12u64 }
+    }
+    w.buf.push_u16_be(TLV_GRANT_UNICAST_TRANSMISSION)
+    w.buf.push_u16_be(8u16)
+    w.buf.push_byte((grant.message_type.to_u8() << 4u8) | (grant.reserved0 & 0x0Fu8))
+    w.buf.push_byte(grant.log_inter_message_period.to_u8())
+    w.buf.push_u32_be(grant.duration_field)
+    w.buf.push_byte(grant.reserved1)
+    w.buf.push_byte(if grant.renewal_invited { 1u8 } else { 0u8 })
+}
+
+/// Appends a `CANCEL_UNICAST_TRANSMISSION` TLV (`0x0006`) to the open packet.
+pub fn PtpWriter.push_cancel_unicast_tlv(
+    mut w: PtpWriter,
+    cancel: CancelUnicastTransmissionTlv,
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    if (w.buf.len() - w.pkt_start) + 6u64 > 65535u64 {
+        fail .MessageLengthOverflow { length: (w.buf.len() - w.pkt_start) + 6u64 }
+    }
+    w.buf.push_u16_be(TLV_CANCEL_UNICAST_TRANSMISSION)
+    w.buf.push_u16_be(2u16)
+    w.buf.push_byte((cancel.message_type.to_u8() << 4u8) | (cancel.flags & 0x0Fu8))
+    w.buf.push_byte(cancel.reserved)
+}
+
+/// Appends an `ACKNOWLEDGE_CANCEL_UNICAST_TRANSMISSION` TLV (`0x0007`) to the open packet.
+pub fn PtpWriter.push_ack_cancel_unicast_tlv(
+    mut w: PtpWriter,
+    ack: AcknowledgeCancelUnicastTransmissionTlv,
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    if (w.buf.len() - w.pkt_start) + 6u64 > 65535u64 {
+        fail .MessageLengthOverflow { length: (w.buf.len() - w.pkt_start) + 6u64 }
+    }
+    w.buf.push_u16_be(TLV_ACKNOWLEDGE_CANCEL_UNICAST_TRANSMISSION)
+    w.buf.push_u16_be(2u16)
+    w.buf.push_byte((ack.message_type.to_u8() << 4u8) | (ack.flags & 0x0Fu8))
+    w.buf.push_byte(ack.reserved)
+}
+
+/// Appends an `ALTERNATE_TIME_OFFSET_INDICATOR` TLV (`0x0009`) to the open packet.
+pub fn PtpWriter.push_alternate_time_offset_tlv(
+    mut w: PtpWriter,
+    key_field: u8,
+    current_offset: i32,
+    jump_seconds: i32,
+    time_of_next_jump: u64,
+    display_name: [u8],
+) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    if time_of_next_jump > MAX_TIMESTAMP_SECONDS || display_name.len() > 255u64 {
+        fail .InvalidTlvPayload { tlv_type: TLV_ALTERNATE_TIME_OFFSET_INDICATOR }
+    }
+    let raw_vlen: u64 = 16u64 + display_name.len()
+    let pad: u64 = raw_vlen & 1u64
+    let vlen: u64 = raw_vlen + pad
+    if (w.buf.len() - w.pkt_start) + 4u64 + vlen > 65535u64 {
+        fail .MessageLengthOverflow { length: (w.buf.len() - w.pkt_start) + 4u64 + vlen }
+    }
+    w.buf.push_u16_be(TLV_ALTERNATE_TIME_OFFSET_INDICATOR)
+    w.buf.push_u16_be(vlen.to_u16())
+    w.buf.push_byte(key_field)
+    w.buf.push_u32_be(current_offset.to_u32())
+    w.buf.push_u32_be(jump_seconds.to_u32())
+    w.buf.push_u16_be(((time_of_next_jump >> 32u64) & 0xFFFFu64).to_u16())
+    w.buf.push_u32_be((time_of_next_jump & 0xFFFF_FFFFu64).to_u32())
+    w.buf.push_byte(display_name.len().to_u8())
+    w.buf.push_bytes(display_name)
+    if pad == 1u64 {
+        w.buf.push_byte(0u8)
+    }
+}
+
+/// Appends a zero-filled `PAD` TLV (`0x8008`) of even length `pad_len`.
+pub fn PtpWriter.push_pad_tlv(mut w: PtpWriter, pad_len: u16) fails { PtpError } {
+    if !w.pkt_open {
+        fail .InvalidWriterState
+    }
+    if (pad_len & 1u16) != 0u16 {
+        fail .OddTlvLength { tlv_type: TLV_PAD, length: pad_len }
+    }
+    let need: u64 = 4u64 + pad_len.to_u64()
+    if (w.buf.len() - w.pkt_start) + need > 65535u64 {
+        fail .MessageLengthOverflow { length: (w.buf.len() - w.pkt_start) + need }
+    }
+    w.buf.push_u16_be(TLV_PAD)
+    w.buf.push_u16_be(pad_len)
+    let i: u64 = 0u64
+    while i < pad_len.to_u64() {
+        w.buf.push_byte(0u8)
+        i += 1u64
+    }
+}

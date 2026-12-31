@@ -1,0 +1,633 @@
+/// Unit tests for IEEE 1588-2019 TLV iterators and all typed TLV decoders (`tlv.blood`),
+/// IEEE 802.1AS gPTP `Follow_Up` Information TLV, IEEE 1588-2019 §9.3 BMCA Figures 34 & 35
+/// dataset comparison and state decision, and §11.3 / §11.4 exact 128-bit E2E/P2P delay
+/// and offset-from-master calculations (`bmca.blood`).
+namespace ptp_ieee1588
+
+test "tlv_gptp_follow_up_info_roundtrip" {
+    let hdr: PtpHeader = PtpHeader {
+        sdo_id: SdoId.gptp(),
+        message_type: .FollowUp,
+        version: PtpVersion.v2_1(),
+        message_length: 44u16,
+        domain_number: 0u8,
+        flags: PtpFlags.empty().with(FLAG_PTP_TIMESCALE),
+        correction_field: ScaledNs.from_raw(0x0000_0000_0005_4000i64),
+        message_type_specific: 0u32,
+        source_port_identity: PortIdentity.new(ClockIdentity.from_u64_be(0x001B_21FF_FE00_0001u64), 1u16),
+        sequence_id: 55u16,
+        control_field: CTRL_FOLLOW_UP,
+        log_message_interval: -3i8,
+    }
+    let body: PtpBody = .FollowUp(FollowUpBody {
+        precise_origin_timestamp: WireTimestamp.new(1_735_600_000u64, 123_456_789u32)?,
+    })
+    let info: GptpFollowUpInfoTlv = GptpFollowUpInfoTlv {
+        cumulative_scaled_rate_offset: -41_943i32,
+        gm_time_base_indicator: 7u16,
+        last_gm_phase_change: GptpScaledNs96 {
+            nanoseconds_msb: -1i16,
+            nanoseconds_lsb: 0xFFFF_FFFF_FFFF_F000u64,
+            fractional_nanoseconds: 0x8000u16,
+        },
+        scaled_last_gm_freq_change: 12_345i32,
+    }
+
+    let buf: [u8; 128] = [0u8; 128]
+    let w: SlicePtpWriter = SlicePtpWriter.new()
+    w.begin_packet(mut buf, hdr, body)?
+    w.push_gptp_follow_up_info_tlv(mut buf, info)?
+    let pkt_len: u64 = w.finish_packet(mut buf)?
+    assert pkt_len == 44u64 + 32u64
+
+    let pkt: PtpPacketView = parse_packet_exact(buf[0u64..pkt_len])?
+    assert pkt.header.message_length == 76u16
+    assert pkt.header.sdo_id == SdoId.gptp()
+
+    let it: TlvIter = pkt.tlvs()
+    let raw: RawTlvView = it.next()? ?? fail PtpError.InvalidWriterState
+    assert raw.tlv_type_raw == TLV_ORGANIZATION_EXTENSION
+    assert raw.value.len() == 28u64
+    let typed: TypedTlvView = raw.decode()?
+    let ok: bool = match typed {
+        .OrganizationExtension(org) => {
+            assert org.is_gptp_follow_up_info()
+            match org.as_gptp_follow_up_info() {
+                .Some(decoded) => decoded == info,
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+    assert ok
+    assert it.next()? is .None
+}
+
+test "tlv_path_trace_iter_and_loop_detection" {
+    let c1: ClockIdentity = ClockIdentity.from_u64_be(0x0001_02FF_FE03_0405u64)
+    let c2: ClockIdentity = ClockIdentity.from_u64_be(0x0010_20FF_FE30_4050u64)
+    let c3: ClockIdentity = ClockIdentity.from_u64_be(0xAABB_CCFF_FEDD_EEFFu64)
+    let c4: ClockIdentity = ClockIdentity.from_u64_be(0x1122_33FF_FE44_5566u64)
+    let clocks: [ClockIdentity; 3] = [c1, c2, c3]
+
+    let hdr: PtpHeader = PtpHeader.new(.Announce, 0u8, PortIdentity.new(c3, 1u16), 99u16)
+    let ann: PtpBody = .Announce(AnnounceBody {
+        origin_timestamp: WireTimestamp.new(1_700_000_000u64, 0u32)?,
+        current_utc_offset: 37i16,
+        reserved: 0u8,
+        grandmaster_priority1: 128u8,
+        grandmaster_clock_quality: ClockQuality.new(6u8, CLOCK_ACCURACY_NS100, 0x436Au16),
+        grandmaster_priority2: 128u8,
+        grandmaster_identity: c1,
+        steps_removed: 2u16,
+        time_source: .Atomic,
+    })
+
+    let buf: [u8; 256] = [0u8; 256]
+    let w: SlicePtpWriter = SlicePtpWriter.new()
+    w.begin_packet(mut buf, hdr, ann)?
+    w.push_path_trace_tlv(mut buf, clocks)?
+    let n: u64 = w.finish_packet(mut buf)?
+    assert n == 64u64 + 4u64 + 24u64
+
+    let pkt: PtpPacketView = parse_packet_exact(buf[0u64..n])?
+    let it: TlvIter = pkt.tlvs()
+    let raw: RawTlvView = it.next()? ?? fail PtpError.InvalidWriterState
+    assert raw.tlv_type.announce_propagate()
+    let decoded: TypedTlvView = raw.decode()?
+    let verified: bool = match decoded {
+        .PathTrace(pt) => {
+            assert pt.count() == 3u64
+            assert pt.get(0u64) == .Some(c1)
+            assert pt.get(1u64) == .Some(c2)
+            assert pt.get(2u64) == .Some(c3)
+            assert pt.get(3u64) is .None
+            assert pt.contains(c2)
+            assert !pt.contains(c4)
+            let pit: PathTraceIter = pt.iter()
+            assert pit.next() == .Some(c1)
+            assert pit.next() == .Some(c2)
+            assert pit.next() == .Some(c3)
+            assert pit.next() is .None
+            true
+        }
+        _ => false,
+    }
+    assert verified
+}
+
+test "tlv_unicast_negotiation_management_alt_offset_and_pad" {
+    let hdr: PtpHeader = PtpHeader.new(.Signaling, 24u8, PortIdentity.zero(), 12u16)
+    let sig: PtpBody = .Signaling(SignalingBody { target_port_identity: PortIdentity.all_ports() })
+
+    let req: RequestUnicastTransmissionTlv = RequestUnicastTransmissionTlv {
+        message_type: .Sync,
+        reserved: 0u8,
+        log_inter_message_period: -4i8,
+        duration_field: 300u32,
+    }
+    let grant: GrantUnicastTransmissionTlv = GrantUnicastTransmissionTlv {
+        message_type: .Announce,
+        reserved0: 0u8,
+        log_inter_message_period: 0i8,
+        duration_field: 600u32,
+        reserved1: 0u8,
+        renewal_invited: true,
+    }
+    let cancel: CancelUnicastTransmissionTlv = CancelUnicastTransmissionTlv {
+        message_type: .DelayResp,
+        flags: 0x03u8,
+        reserved: 0u8,
+    }
+    let ack: AcknowledgeCancelUnicastTransmissionTlv = AcknowledgeCancelUnicastTransmissionTlv {
+        message_type: .DelayResp,
+        flags: 0x01u8,
+        reserved: 0u8,
+    }
+
+    let name_bytes: [u8; 3] = [85u8, 84u8, 67u8] // "UTC" (odd length -> auto-padded to even!)
+    let buf: [u8; 256] = [0u8; 256]
+    let w: SlicePtpWriter = SlicePtpWriter.new()
+    w.begin_packet(mut buf, hdr, sig)?
+    w.push_request_unicast_tlv(mut buf, req)?
+    w.push_grant_unicast_tlv(mut buf, grant)?
+    w.push_cancel_unicast_tlv(mut buf, cancel)?
+    w.push_ack_cancel_unicast_tlv(mut buf, ack)?
+    w.push_alternate_time_offset_tlv(mut buf, 1u8, -10_800i32, 3600i32, 1_800_000_000u64, name_bytes)?
+    w.push_pad_tlv(mut buf, 4u16)?
+    w.push_pad_tlv(mut buf, 0u16)? // zero-length trailing TLV (upstream statime edge case!)
+    let n: u64 = w.finish_packet(mut buf)?
+
+    let pkt: PtpPacketView = parse_packet_exact(buf[0u64..n])?
+    let it: TlvIter = pkt.tlvs()
+
+    let t0: TypedTlvView = (it.next()? ?? fail PtpError.InvalidWriterState).decode()?
+    assert match t0 { .RequestUnicastTransmission(v) => v == req, _ => false }
+    let t1: TypedTlvView = (it.next()? ?? fail PtpError.InvalidWriterState).decode()?
+    assert match t1 { .GrantUnicastTransmission(v) => v == grant, _ => false }
+    let t2: TypedTlvView = (it.next()? ?? fail PtpError.InvalidWriterState).decode()?
+    assert match t2 { .CancelUnicastTransmission(v) => v == cancel, _ => false }
+    let t3: TypedTlvView = (it.next()? ?? fail PtpError.InvalidWriterState).decode()?
+    assert match t3 { .AcknowledgeCancelUnicastTransmission(v) => v == ack, _ => false }
+    let t4: TypedTlvView = (it.next()? ?? fail PtpError.InvalidWriterState).decode()?
+    assert match t4 {
+        .AlternateTimeOffsetIndicator(a) => {
+            a.key_field == 1u8
+                && a.current_offset == -10_800i32
+                && a.jump_seconds == 3600i32
+                && a.time_of_next_jump == 1_800_000_000u64
+                && slice_eq(a.display_name, name_bytes)
+        }
+        _ => false,
+    }
+    let t5: TypedTlvView = (it.next()? ?? fail PtpError.InvalidWriterState).decode()?
+    assert match t5 { .Pad(p) => p.data.len() == 4u64, _ => false }
+    let t6: TypedTlvView = (it.next()? ?? fail PtpError.InvalidWriterState).decode()?
+    assert match t6 { .Pad(p) => p.data.len() == 0u64, _ => false }
+    assert it.next()? is .None
+}
+
+test "tlv_management_and_error_status_and_announce_propagate" {
+    let hdr: PtpHeader = PtpHeader.new(.Management, 0u8, PortIdentity.zero(), 1u16)
+    let mbody: PtpBody = .Management(ManagementBody {
+        target_port_identity: PortIdentity.all_ports(),
+        starting_boundary_hops: 2u8,
+        boundary_hops: 1u8,
+        action: .Response,
+        reserved: 0u8,
+    })
+    let mdata: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    // ManagementErrorStatus: errorId=0x0002 (NO_SUCH_ID), mgmtId=0x2000, reserved=0, len=2, "OK", pad=0 (total 12B)
+    let err_val: [u8; 12] = [
+        0x00u8, 0x02u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        2u8, 79u8, 75u8, 0u8,
+    ]
+    let org_prop: [u8; 8] = [0x00u8, 0x1Bu8, 0x19u8, 0x00u8, 0x00u8, 0x02u8, 0xAAu8, 0xBBu8]
+
+    let buf: [u8; 256] = [0u8; 256]
+    let w: SlicePtpWriter = SlicePtpWriter.new()
+    w.begin_packet(mut buf, hdr, mbody)?
+    w.push_management_tlv(mut buf, 0x2000u16, mdata)?
+    w.push_raw_tlv(mut buf, TLV_MANAGEMENT_ERROR_STATUS, err_val)?
+    w.push_raw_tlv(mut buf, TLV_ORGANIZATION_EXTENSION_PROPAGATE, org_prop)?
+    let n: u64 = w.finish_packet(mut buf)?
+
+    let pkt: PtpPacketView = parse_packet_exact(buf[0u64..n])?
+    let it: TlvIter = pkt.tlvs()
+    let r0: RawTlvView = it.next()? ?? fail PtpError.InvalidWriterState
+    assert !r0.tlv_type.announce_propagate()
+    assert match r0.decode()? {
+        .Management(m) => m.management_id == 0x2000u16 && slice_eq(m.data, mdata),
+        _ => false,
+    }
+    let r1: RawTlvView = it.next()? ?? fail PtpError.InvalidWriterState
+    assert match r1.decode()? {
+        .ManagementErrorStatus(e) => {
+            e.management_error_id == 2u16
+                && e.management_id == 0x2000u16
+                && e.display_data.len() == 2u64
+                && e.display_data[0u64] == 79u8
+                && e.display_data[1u64] == 75u8
+        }
+        _ => false,
+    }
+    let r2: RawTlvView = it.next()? ?? fail PtpError.InvalidWriterState
+    assert r2.tlv_type.announce_propagate()
+    assert it.next()? is .None
+
+    // Announce-propagate filtered iterator returns only the 0x4000 TLV
+    let pit: TlvIter = pkt.tlvs()
+    let p0: RawTlvView = pit.next_announce_propagate()? ?? fail PtpError.InvalidWriterState
+    assert p0.tlv_type_raw == TLV_ORGANIZATION_EXTENSION_PROPAGATE
+    assert pit.next_announce_propagate()? is .None
+}
+
+test "tlv_odd_length_truncated_and_trailing_bytes_rejected" {
+    // Odd length TLV rejected
+    let odd: [u8; 7] = [0x80u8, 0x08u8, 0x00u8, 0x03u8, 0u8, 0u8, 0u8]
+    let got_odd: Result<u64, PtpError> = try validate_tlv_suffix(odd)
+    assert got_odd == .Err(.OddTlvLength { tlv_type: TLV_PAD, length: 3u16 })
+
+    // Truncated TLV rejected
+    let trunc: [u8; 6] = [0x00u8, 0x08u8, 0x00u8, 0x08u8, 0u8, 0u8]
+    let got_trunc: Result<u64, PtpError> = try validate_tlv_suffix(trunc)
+    assert got_trunc == .Err(.TruncatedTlv { tlv_type: TLV_PATH_TRACE, declared: 8u16, available: 2u64 })
+
+    // Trailing 2 bytes (< 4B TLV header) rejected
+    let trail: [u8; 6] = [0x80u8, 0x08u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8]
+    let got_trail: Result<u64, PtpError> = try validate_tlv_suffix(trail)
+    assert got_trail == .Err(.TrailingTlvBytes { remaining: 2u64 })
+
+    // PathTrace non-multiple of 8 rejected on decode
+    let bad_pt: RawTlvView = RawTlvView {
+        tlv_type_raw: TLV_PATH_TRACE,
+        tlv_type: .PathTrace,
+        value: [1u8, 2u8, 3u8, 4u8],
+    }
+    let got_pt_err: Result<TypedTlvView, PtpError> = try bad_pt.decode()
+    assert got_pt_err is .Err(.InvalidTlvPayload { tlv_type: TLV_PATH_TRACE })
+}
+
+test "bmca_figure_34_all_tiebreakers" {
+    // Ported from upstream statime 0.5.0 src/bmc/dataset_comparison.rs::figure_34
+    let id_a: ClockIdentity = ClockIdentity.from_bytes([1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8])
+    let id_b: ClockIdentity = ClockIdentity.from_bytes([2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8])
+
+    let a: BmcaDataset = BmcaDataset.from_default_ds(128u8, ClockQuality.new(248u8, CLOCK_ACCURACY_US1, 0x1000u16), 128u8, id_a)
+    let b: BmcaDataset = BmcaDataset.from_default_ds(128u8, ClockQuality.new(248u8, CLOCK_ACCURACY_US1, 0x1000u16), 128u8, id_b)
+
+    // 6. Grandmaster Identity tie-breaker (smaller wins)
+    assert bmca_compare(a, b) is .Better
+    assert bmca_compare(b, a) is .Worse
+
+    // 5. Priority2 overrides GM Identity
+    a.grandmaster_priority2 = 129u8
+    b.grandmaster_priority2 = 128u8
+    assert bmca_compare(a, b) is .Worse
+    assert bmca_compare(b, a) is .Better
+
+    // 4. offsetScaledLogVariance overrides Priority2
+    a.grandmaster_clock_quality.offset_scaled_log_variance = 0x0500u16
+    b.grandmaster_clock_quality.offset_scaled_log_variance = 0x1000u16
+    assert bmca_compare(a, b) is .Better
+    assert bmca_compare(b, a) is .Worse
+
+    // 3. clockAccuracy overrides variance (NS1 = 0x1D < US1 = 0x23)
+    a.grandmaster_clock_quality.clock_accuracy = CLOCK_ACCURACY_US1
+    b.grandmaster_clock_quality.clock_accuracy = CLOCK_ACCURACY_NS1
+    assert bmca_compare(a, b) is .Worse
+    assert bmca_compare(b, a) is .Better
+
+    // 2. clockClass overrides clockAccuracy (6 < 7)
+    a.grandmaster_clock_quality.clock_class = 6u8
+    b.grandmaster_clock_quality.clock_class = 7u8
+    assert bmca_compare(a, b) is .Better
+    assert bmca_compare(b, a) is .Worse
+
+    // 1. priority1 overrides clockClass
+    a.grandmaster_priority1 = 129u8
+    b.grandmaster_priority1 = 128u8
+    assert bmca_compare(a, b) is .Worse
+    assert bmca_compare(b, a) is .Better
+    assert bmca_compare(b, a).is_better()
+    assert bmca_compare(a, b).is_worse()
+    assert bmca_compare(b, a).as_ordering() is .Greater
+}
+
+test "bmca_figure_35_all_topology_and_error_branches" {
+    // Ported from upstream statime 0.5.0 src/bmc/dataset_comparison.rs::figure_35
+    let id_a: ClockIdentity = ClockIdentity.from_bytes([1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8])
+    let id_b: ClockIdentity = ClockIdentity.from_bytes([2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8])
+    let id_c: ClockIdentity = ClockIdentity.from_bytes([3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8])
+    let gm: ClockIdentity = ClockIdentity.from_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+    let q: ClockQuality = ClockQuality.new(6u8, CLOCK_ACCURACY_NS25, 0x4E5Du16)
+
+    // Local D0 vs D0 -> Same
+    let d0: BmcaDataset = BmcaDataset.from_default_ds(128u8, q, 128u8, id_a)
+    assert bmca_compare(d0, d0) is .Same
+
+    // Identical foreign announces (port 1) -> Error2
+    let a: BmcaDataset = BmcaDataset {
+        grandmaster_priority1: 128u8,
+        grandmaster_clock_quality: q,
+        grandmaster_priority2: 128u8,
+        grandmaster_identity: gm,
+        steps_removed: 1u16,
+        sender_port_identity: PortIdentity.new(id_a, 1u16),
+        receiver_port_identity: PortIdentity.new(id_b, 1u16),
+    }
+    let b: BmcaDataset = a
+    assert bmca_compare(a, b) is .Error2
+    assert bmca_compare(a, b).is_error()
+
+    // diff == 0, same sender, receiver port_number tie-break
+    a.receiver_port_identity.port_number = 2u16
+    b.receiver_port_identity.port_number = 1u16
+    assert bmca_compare(a, b) is .WorseByTopology
+    assert bmca_compare(b, a) is .BetterByTopology
+
+    // diff == 0, sender PortIdentity tie-break overrides receiver port
+    a.sender_port_identity = PortIdentity.new(id_a, 1u16)
+    b.sender_port_identity = PortIdentity.new(id_b, 1u16)
+    assert bmca_compare(a, b) is .BetterByTopology
+    assert bmca_compare(b, a) is .WorseByTopology
+
+    // diff == -1 (b.steps = a.steps + 1):
+    // Case 1: b.receiver == b.sender -> Error1
+    a.steps_removed = 0u16
+    b.steps_removed = 1u16
+    b.sender_port_identity = PortIdentity.new(id_b, 1u16)
+    b.receiver_port_identity = PortIdentity.new(id_b, 1u16)
+    assert bmca_compare(a, b) is .Error1
+    assert bmca_compare(b, a) is .Error1
+
+    // Case 2: b.receiver > b.sender -> BetterByTopology / WorseByTopology
+    b.receiver_port_identity = PortIdentity.new(id_c, 1u16)
+    assert bmca_compare(a, b) is .BetterByTopology
+    assert bmca_compare(b, a) is .WorseByTopology
+
+    // Case 3: b.receiver < b.sender -> Better / Worse
+    b.receiver_port_identity = PortIdentity.new(id_a, 1u16)
+    assert bmca_compare(a, b) is .Better
+    assert bmca_compare(b, a) is .Worse
+
+    // diff <= -2 / diff >= +2 -> Better / Worse
+    a.steps_removed = 0u16
+    b.steps_removed = 2u16
+    assert bmca_compare(a, b) is .Better
+    assert bmca_compare(b, a) is .Worse
+}
+
+test "bmca_state_decision_recommendations" {
+    let gm_id: ClockIdentity = ClockIdentity.from_u64_be(0x0001_0000_0000_0001u64)
+    let local_id: ClockIdentity = ClockIdentity.from_u64_be(0x0002_0000_0000_0002u64)
+    let d0_gm: BmcaDataset = BmcaDataset.from_default_ds(64u8, ClockQuality.new(6u8, CLOCK_ACCURACY_NS25, 0x4E5Du16), 128u8, gm_id)
+    let d0_ord: BmcaDataset = BmcaDataset.from_default_ds(128u8, ClockQuality.default_ordinary(), 128u8, local_id)
+
+    let foreign_gm: BmcaDataset = BmcaDataset {
+        grandmaster_priority1: 64u8,
+        grandmaster_clock_quality: ClockQuality.new(6u8, CLOCK_ACCURACY_NS25, 0x4E5Du16),
+        grandmaster_priority2: 128u8,
+        grandmaster_identity: gm_id,
+        steps_removed: 0u16,
+        sender_port_identity: PortIdentity.new(gm_id, 1u16),
+        receiver_port_identity: PortIdentity.new(local_id, 1u16),
+    }
+
+    // No foreign announce -> MasterLocal
+    assert bmca_recommend_state(d0_ord, .None, .None, false) is .MasterLocal
+    // Ordinary clock sees better foreign GM on port 1 -> Slave
+    assert bmca_recommend_state(d0_ord, .Some(foreign_gm), .Some(foreign_gm), false) is .Slave
+    // Boundary clock port 2 has no foreign GM while port 1 sees foreign GM -> MasterBoundary
+    assert bmca_recommend_state(d0_ord, .Some(foreign_gm), .None, false) is .MasterBoundary
+    // Class 6 GM beats ordinary foreign clock -> MasterLocal
+    assert bmca_recommend_state(d0_gm, .Some(d0_ord), .Some(d0_ord), false) is .MasterLocal
+}
+
+test "e2e_and_p2p_offset_delay_exact_128bit_math" {
+    // E2E scenario: Slave is +100 ns ahead of Master, symmetric path delay = 50 ns,
+    // transparent clock adds +10.25 ns on Sync, +1.75 ns on Follow_Up, +20.5 ns on Delay_Req.
+    let base_sec: u64 = 0x0000_7FFF_1234_5678u64 // huge 48-bit second proving zero i64 overflow!
+    let t1: WireTimestamp = WireTimestamp.new(base_sec, 1_000u32)?
+    // t2 = t1 + delay(50) + offset(+100) + corr_sync(10) + corr_fu(2) = 1_162 (with 0.0 fractional net)
+    let t2: WireTimestamp = WireTimestamp.new(base_sec, 1_162u32)?
+    let t3: WireTimestamp = WireTimestamp.new(base_sec, 2_100u32)? // Master time = 2000
+    // t4 = master(2000) + delay(50) + corr_dr(20) = 2070 -> +0.5 ns sub-ns corr tested below
+    let t4: WireTimestamp = WireTimestamp.new(base_sec, 2_070u32)?
+
+    let c_sync: ScaledNs = ScaledNs.from_nanos(10.25f64)?
+    let c_fu: ScaledNs = ScaledNs.from_nanos(1.75f64)?   // sum = 12.0 ns exact
+    let c_dr: ScaledNs = ScaledNs.from_nanos(20.0f64)?
+
+    let e2e: E2eMeasurement = compute_e2e_offset_delay(t1, t2, t3, t4, c_sync, c_fu, c_dr)
+    assert e2e.mean_path_delay_ns == Int128.from_i64(50i64)
+    assert e2e.offset_from_master_ns == Int128.from_i64(100i64)
+    assert e2e.mean_path_delay_scaled_ns == Int128.from_i64(50i64 * 65536i64)
+    assert e2e.offset_from_master_scaled_ns == Int128.from_i64(100i64 * 65536i64)
+
+    // Sub-nanosecond precision check (0.5 ns correction on Delay_Resp shifts delay by -0.25 ns, offset by +0.25 ns)
+    let e2e_sub: E2eMeasurement = compute_e2e_offset_delay(
+        t1,
+        t2,
+        t3,
+        t4,
+        c_sync,
+        c_fu,
+        ScaledNs.from_nanos(20.5f64)?,
+    )
+    assert e2e_sub.mean_path_delay_scaled_ns == Int128.from_i64(50i64 * 65536i64 - 16384i64)
+    assert e2e_sub.offset_from_master_scaled_ns == Int128.from_i64(100i64 * 65536i64 + 16384i64)
+
+    // P2P two-step scenario: link delay = 30 ns, responder turnaround = 500 ns, peer offset = +5000 ns
+    let p_t1: WireTimestamp = WireTimestamp.new(base_sec, 10_000u32)?
+    let p_t2: WireTimestamp = WireTimestamp.new(base_sec, 15_030u32)?
+    let p_t3: WireTimestamp = WireTimestamp.new(base_sec, 15_530u32)?
+    let p_t4: WireTimestamp = WireTimestamp.new(base_sec, 10_560u32)?
+    let p2p: P2pMeasurement = compute_p2p_link_delay(
+        p_t1,
+        p_t2,
+        p_t3,
+        p_t4,
+        ScaledNs.zero(),
+        ScaledNs.zero(),
+    )
+    assert p2p.mean_link_delay_ns == Int128.from_i64(30i64)
+    assert p2p.mean_link_delay_scaled_ns == Int128.from_i64(30i64 * 65536i64)
+
+    // P2P one-step scenario: turnaround (500 ns) carried in corr_pdelay_resp, t2 = t3 = 0
+    let p2p_one: P2pMeasurement = compute_p2p_link_delay(
+        p_t1,
+        WireTimestamp.zero(),
+        WireTimestamp.zero(),
+        p_t4,
+        ScaledNs.from_nanos_i64(500i64)?,
+        ScaledNs.zero(),
+    )
+    assert p2p_one.mean_link_delay_ns == Int128.from_i64(30i64)
+
+    // P2P offset from master using measured link delay (30 ns)
+    let off_p2p: Int128 = compute_p2p_offset_from_master(
+        WireTimestamp.new(base_sec, 1_000u32)?,
+        WireTimestamp.new(base_sec, 1_130u32)?, // delay 30 + offset 100
+        ScaledNs.zero(),
+        ScaledNs.zero(),
+        p2p.mean_link_delay_scaled_ns,
+    )
+    assert off_p2p == Int128.from_i64(100i64 * 65536i64)
+}
+
+test "tlv_type_classification_and_propagate_boundaries" {
+    assert TlvType.from_u16(0x0008u16).announce_propagate()
+    assert TlvType.from_u16(0x0009u16).announce_propagate()
+    assert !TlvType.from_u16(0x3FFFu16).announce_propagate()
+    assert TlvType.from_u16(0x4000u16).announce_propagate()
+    assert TlvType.from_u16(0x7FFFu16).announce_propagate()
+    assert !TlvType.from_u16(0x8000u16).announce_propagate()
+    assert !TlvType.from_u16(0x8008u16).announce_propagate()
+
+    assert TlvType.from_u16(0x2000u16) is .Legacy { raw: 0x2000u16 }
+    assert TlvType.from_u16(0x2004u16) is .Experimental { raw: 0x2004u16 }
+    assert TlvType.from_u16(0x7F00u16) is .Experimental { raw: 0x7F00u16 }
+    assert TlvType.from_u16(0xFF00u16) is .CsptpRequest
+    assert TlvType.from_u16(0xFF01u16) is .CsptpResponse
+    assert TlvType.from_u16(0xFF02u16) is .CsptpStatus
+    assert TlvType.from_u16(0x8009u16) is .Authentication
+    assert TlvType.from_u16(0x8007u16) is .CumulativeRateRatio
+    assert TlvType.from_u16(0x0000u16) is .Reserved { raw: 0x0000u16 }
+
+    // Round-trip key TLV codes
+    let codes: [u16; 12] = [
+        0x0001u16, 0x0002u16, 0x0003u16, 0x0004u16, 0x0005u16, 0x0006u16,
+        0x0007u16, 0x0008u16, 0x0009u16, 0x4000u16, 0x8008u16, 0xFF02u16,
+    ]
+    let i: u64 = 0u64
+    while i < codes.len() {
+        assert TlvType.from_u16(codes[i]).to_u16() == codes[i]
+        i += 1u64
+    }
+}
+
+test "tlv_typed_error_edge_cases_and_non_gptp_org_ext" {
+    // Non-gPTP OrganizationExtension (different OUI) returns None from as_gptp_follow_up_info
+    let other_org: OrganizationExtensionTlvView = OrganizationExtensionTlvView.parse(
+        TLV_ORGANIZATION_EXTENSION,
+        [0x00u8, 0x1Bu8, 0x19u8, 0x00u8, 0x00u8, 0x01u8, 0u8, 0u8],
+    )?
+    assert !other_org.is_gptp_follow_up_info()
+    assert other_org.as_gptp_follow_up_info() is .None
+
+    // Too short OrganizationExtension (< 6 bytes) rejected
+    let r_org: Result<OrganizationExtensionTlvView, PtpError> = try OrganizationExtensionTlvView.parse(
+        TLV_ORGANIZATION_EXTENSION,
+        [1u8, 2u8, 3u8, 4u8],
+    )
+    assert r_org is .Err(.InvalidTlvPayload { tlv_type: TLV_ORGANIZATION_EXTENSION })
+
+    // Minimal 8-byte ManagementErrorStatus (empty display_data)
+    let min_err: ManagementErrorStatusTlvView = ManagementErrorStatusTlvView.parse([
+        0x00u8, 0x01u8, 0x00u8, 0x05u8, 0u8, 0u8, 0u8, 0u8,
+    ])?
+    assert min_err.management_error_id == 1u16
+    assert min_err.management_id == 5u16
+    assert min_err.display_data.is_empty()
+
+    // AlternateTimeOffsetIndicator with even-length display name (no pad byte)
+    let hdr: PtpHeader = PtpHeader.new(.Announce, 0u8, PortIdentity.zero(), 1u16)
+    let ann: PtpBody = .Announce(AnnounceBody {
+        origin_timestamp: WireTimestamp.zero(),
+        current_utc_offset: 37i16,
+        reserved: 0u8,
+        grandmaster_priority1: 128u8,
+        grandmaster_clock_quality: ClockQuality.default_ordinary(),
+        grandmaster_priority2: 128u8,
+        grandmaster_identity: ClockIdentity.zero(),
+        steps_removed: 0u16,
+        time_source: .InternalOscillator,
+    })
+    let buf: [u8; 128] = [0u8; 128]
+    let w: SlicePtpWriter = SlicePtpWriter.new()
+    w.begin_packet(mut buf, hdr, ann)?
+    w.push_alternate_time_offset_tlv(mut buf, 2u8, -18_000i32, 0i32, 0u64, [69u8, 83u8, 84u8, 50u8])? // "EST2" (4B)
+    let n: u64 = w.finish_packet(mut buf)?
+    assert n == 64u64 + 4u64 + 20u64
+    let pkt: PtpPacketView = parse_packet_exact(buf[0u64..n])?
+    let tit: TlvIter = pkt.tlvs()
+    let raw: RawTlvView = tit.next()? ?? fail PtpError.InvalidWriterState
+    assert raw.value.len() == 20u64
+    assert match raw.decode()? {
+        .AlternateTimeOffsetIndicator(a) => a.display_name.len() == 4u64 && a.current_offset == -18_000i32,
+        _ => false,
+    }
+
+    // Invalid Unicast Request TLV (bad length & invalid messageType nibble)
+    let r_u1: Result<RequestUnicastTransmissionTlv, PtpError> = try RequestUnicastTransmissionTlv.parse([0u8, 0u8, 0u8, 0u8])
+    assert r_u1 is .Err(.InvalidTlvPayload { .. })
+    let r_u2: Result<RequestUnicastTransmissionTlv, PtpError> = try RequestUnicastTransmissionTlv.parse([0x50u8, 0u8, 0u8, 0u8, 0u8, 10u8])
+    assert r_u2 == .Err(.UnknownMessageType { raw: 5u8 })
+}
+
+test "bmca_wire_announce_packets_end_to_end" {
+    let gm_gps: ClockIdentity = ClockIdentity.from_u64_be(0x001B_21FF_FE00_0001u64)
+    let gm_ntp: ClockIdentity = ClockIdentity.from_u64_be(0x001B_21FF_FE00_0002u64)
+    let rx_port: PortIdentity = PortIdentity.new(ClockIdentity.from_u64_be(0xAABB_CCFF_FE00_0009u64), 1u16)
+
+    let h1: PtpHeader = PtpHeader.new(.Announce, 0u8, PortIdentity.new(gm_gps, 1u16), 10u16)
+    let a1: AnnounceBody = AnnounceBody {
+        origin_timestamp: WireTimestamp.new(1_735_600_000u64, 0u32)?,
+        current_utc_offset: 37i16,
+        reserved: 0u8,
+        grandmaster_priority1: 128u8,
+        grandmaster_clock_quality: ClockQuality.new(6u8, CLOCK_ACCURACY_NS25, 0x4E5Du16),
+        grandmaster_priority2: 128u8,
+        grandmaster_identity: gm_gps,
+        steps_removed: 0u16,
+        time_source: .Gps,
+    }
+    let h2: PtpHeader = PtpHeader.new(.Announce, 0u8, PortIdentity.new(gm_ntp, 1u16), 11u16)
+    let a2: AnnounceBody = AnnounceBody {
+        origin_timestamp: WireTimestamp.new(1_735_600_000u64, 0u32)?,
+        current_utc_offset: 37i16,
+        reserved: 0u8,
+        grandmaster_priority1: 128u8,
+        grandmaster_clock_quality: ClockQuality.new(52u8, CLOCK_ACCURACY_US100, 0x6000u16),
+        grandmaster_priority2: 128u8,
+        grandmaster_identity: gm_ntp,
+        steps_removed: 1u16,
+        time_source: .Ntp,
+    }
+
+    let b1: [u8; 64] = [0u8; 64]
+    let b2: [u8; 64] = [0u8; 64]
+    let w: SlicePtpWriter = SlicePtpWriter.new()
+    let _ = w.write_packet(mut b1, h1, .Announce(a1))?
+    w.reset()
+    let _ = w.write_packet(mut b2, h2, .Announce(a2))?
+
+    let p1: PtpPacketView = parse_packet_exact(b1)?
+    let p2: PtpPacketView = parse_packet_exact(b2)?
+    let ds1: BmcaDataset = match p1.body {
+        .Announce(ab) => BmcaDataset.from_announce(p1.header, ab, rx_port),
+        _ => fail PtpError.InvalidWriterState,
+    }
+    let ds2: BmcaDataset = match p2.body {
+        .Announce(ab) => BmcaDataset.from_announce(p2.header, ab, rx_port),
+        _ => fail PtpError.InvalidWriterState,
+    }
+    assert ds1.compare(ds2) is .Better
+    assert ds2.compare(ds1) is .Worse
+}
+
+test "e2e_negative_offset_and_sub_nanosecond_truncation" {
+    // Slave is -250 ns BEHIND master, symmetric path delay = 80 ns
+    let t1: WireTimestamp = WireTimestamp.new(500u64, 10_000u32)?
+    let t2: WireTimestamp = WireTimestamp.new(500u64, 9_830u32)?  // 10000 + 80 - 250 = 9830
+    let t3: WireTimestamp = WireTimestamp.new(500u64, 19_750u32)? // master = 20000
+    let t4: WireTimestamp = WireTimestamp.new(500u64, 20_080u32)? // 20000 + 80 = 20080
+    let m: E2eMeasurement = compute_e2e_offset_delay(
+        t1, t2, t3, t4, ScaledNs.zero(), ScaledNs.zero(), ScaledNs.zero(),
+    )
+    assert m.mean_path_delay_ns == Int128.from_i64(80i64)
+    assert m.offset_from_master_ns == Int128.from_i64(-250i64)
+    assert m.mean_path_delay_ns.to_i64_checked()? == 80i64
+    assert m.offset_from_master_ns.to_i64_checked()? == -250i64
+}

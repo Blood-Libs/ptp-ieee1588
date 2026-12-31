@@ -1,0 +1,408 @@
+/// IEEE 1588-2019 §9.3 Best Master Clock Algorithm (BMCA) Data Set Comparison
+/// (Figures 34 & 35) and §11.3 / §11.4 End-to-End (E2E) & Peer-to-Peer (P2P)
+/// delay and offset-from-master calculations in exact 128-bit arithmetic.
+///
+/// 100% pure, zero-allocation (`@derive(Copy)` throughout, `@budget(max_heap_allocs: 0)`).
+namespace ptp_ieee1588
+
+// ---------------------------------------------------------------------------
+// 1. IEEE 1588-2019 §9.3.4 Data Set Comparison Algorithm (Figures 34 & 35)
+// ---------------------------------------------------------------------------
+
+/// Result of comparing dataset `A` against dataset `B` under IEEE 1588-2019 §9.3.4
+/// (Figures 34 and 35).
+@derive(Copy, Eq, Show)
+pub enum DatasetComparison {
+    /// `A` is better than `B` strictly by network topology (same GM).
+    BetterByTopology
+    /// `A` is strictly better than `B` (by clock quality/priority or >= 2 fewer hops).
+    Better
+    /// `A` and `B` represent the exact same local/foreign dataset.
+    Same
+    /// `A` is strictly worse than `B`.
+    Worse
+    /// `A` is worse than `B` strictly by network topology (same GM).
+    WorseByTopology
+    /// IEEE 1588-2019 Fig. 35 `Error-1`: receiver identity equals sender identity on a 1-hop diff.
+    Error1
+    /// IEEE 1588-2019 Fig. 35 `Error-2`: identical sender and receiver port on equal hop count.
+    Error2
+}
+
+/// Returns `true` if `A` beats `B` (`Better` or `BetterByTopology`).
+@inline(always)
+pub fn DatasetComparison.is_better(c: DatasetComparison) -> bool {
+    c is .Better | .BetterByTopology
+}
+
+/// Returns `true` if `A` loses to `B` (`Worse` or `WorseByTopology`).
+@inline(always)
+pub fn DatasetComparison.is_worse(c: DatasetComparison) -> bool {
+    c is .Worse | .WorseByTopology
+}
+
+/// Returns `true` if the comparison detected a topology anomaly (`Error1` or `Error2`).
+@inline(always)
+pub fn DatasetComparison.is_error(c: DatasetComparison) -> bool {
+    c is .Error1 | .Error2
+}
+
+/// Collapses `DatasetComparison` into a standard `Ordering` where `Better > Equal > Worse`.
+@inline(always)
+pub fn DatasetComparison.as_ordering(c: DatasetComparison) -> Ordering {
+    match c {
+        .Better | .BetterByTopology => .Greater,
+        .Same | .Error1 | .Error2 => .Equal,
+        .WorseByTopology | .Worse => .Less,
+    }
+}
+
+/// Comparable BMCA dataset extracted from an `Announce` message (plus receiving port)
+/// or from a clock's own `defaultDS` (`D0`).
+@derive(Copy, Eq, Show)
+pub struct BmcaDataset {
+    pub grandmaster_priority1: u8
+    pub grandmaster_clock_quality: ClockQuality
+    pub grandmaster_priority2: u8
+    pub grandmaster_identity: ClockIdentity
+    pub steps_removed: u16
+    /// `header.source_port_identity` of the `Announce` sender (or local `(clockId, 0)` for `D0`).
+    pub sender_port_identity: PortIdentity
+    /// `PortIdentity` of the local port that received the `Announce` (or local `(clockId, 0)` for `D0`).
+    pub receiver_port_identity: PortIdentity
+}
+
+/// Builds a `BmcaDataset` from a parsed `Announce` header + body and the receiving port's identity.
+@inline(always)
+pub fn BmcaDataset.from_announce(
+    header: PtpHeader,
+    announce: AnnounceBody,
+    receiver_port_identity: PortIdentity,
+) -> BmcaDataset {
+    BmcaDataset {
+        grandmaster_priority1: announce.grandmaster_priority1,
+        grandmaster_clock_quality: announce.grandmaster_clock_quality,
+        grandmaster_priority2: announce.grandmaster_priority2,
+        grandmaster_identity: announce.grandmaster_identity,
+        steps_removed: announce.steps_removed,
+        sender_port_identity: header.source_port_identity,
+        receiver_port_identity,
+    }
+}
+
+/// Builds the local clock dataset `D0` from `defaultDS` parameters (IEEE 1588-2019 §9.3.4:
+/// `stepsRemoved = 0`, `sender = receiver = (clockIdentity, port 0)`).
+@inline(always)
+pub fn BmcaDataset.from_default_ds(
+    priority1: u8,
+    clock_quality: ClockQuality,
+    priority2: u8,
+    clock_identity: ClockIdentity,
+) -> BmcaDataset {
+    let self_port: PortIdentity = PortIdentity.new(clock_identity, 0u16)
+    BmcaDataset {
+        grandmaster_priority1: priority1,
+        grandmaster_clock_quality: clock_quality,
+        grandmaster_priority2: priority2,
+        grandmaster_identity: clock_identity,
+        steps_removed: 0u16,
+        sender_port_identity: self_port,
+        receiver_port_identity: self_port,
+    }
+}
+
+@inline(always)
+priv fn cmp_u8(a: u8, b: u8) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+@inline(always)
+priv fn cmp_u16(a: u16, b: u16) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// IEEE 1588-2019 Figure 34: comparison when `a.grandmaster_identity != b.grandmaster_identity`.
+/// Smaller numeric values win (are `Better`) at every step.
+priv fn bmca_compare_different_gm(a: BmcaDataset, b: BmcaDataset) -> DatasetComparison {
+    let c1: Ordering = cmp_u8(a.grandmaster_priority1, b.grandmaster_priority1)
+    if c1 is .Less { return .Better }
+    if c1 is .Greater { return .Worse }
+
+    let c2: Ordering = cmp_u8(
+        a.grandmaster_clock_quality.clock_class,
+        b.grandmaster_clock_quality.clock_class,
+    )
+    if c2 is .Less { return .Better }
+    if c2 is .Greater { return .Worse }
+
+    let c3: Ordering = cmp_u8(
+        a.grandmaster_clock_quality.clock_accuracy,
+        b.grandmaster_clock_quality.clock_accuracy,
+    )
+    if c3 is .Less { return .Better }
+    if c3 is .Greater { return .Worse }
+
+    let c4: Ordering = cmp_u16(
+        a.grandmaster_clock_quality.offset_scaled_log_variance,
+        b.grandmaster_clock_quality.offset_scaled_log_variance,
+    )
+    if c4 is .Less { return .Better }
+    if c4 is .Greater { return .Worse }
+
+    let c5: Ordering = cmp_u8(a.grandmaster_priority2, b.grandmaster_priority2)
+    if c5 is .Less { return .Better }
+    if c5 is .Greater { return .Worse }
+
+    match a.grandmaster_identity.cmp(b.grandmaster_identity) {
+        .Less => .Better,
+        .Greater => .Worse,
+        .Equal => .Same,
+    }
+}
+
+/// IEEE 1588-2019 Figure 35: comparison when `a.grandmaster_identity == b.grandmaster_identity`.
+priv fn bmca_compare_same_gm(a: BmcaDataset, b: BmcaDataset) -> DatasetComparison {
+    let diff: i32 = a.steps_removed.to_i32() - b.steps_removed.to_i32()
+    if diff >= 2i32 {
+        return .Worse
+    }
+    if diff <= -2i32 {
+        return .Better
+    }
+    if diff == 1i32 {
+        // A is 1 hop further than B: compare Identity of Receiver of A vs Sender of A
+        return match a.receiver_port_identity.cmp(a.sender_port_identity) {
+            .Less => .Worse,
+            .Equal => .Error1,
+            .Greater => .WorseByTopology,
+        }
+    }
+    if diff == -1i32 {
+        // B is 1 hop further than A: compare Identity of Receiver of B vs Sender of B
+        return match b.receiver_port_identity.cmp(b.sender_port_identity) {
+            .Less => .Better,
+            .Equal => .Error1,
+            .Greater => .BetterByTopology,
+        }
+    }
+
+    // steps_removed equal (diff == 0): tie-break by sender PortIdentity, then receiver port_number
+    let s_cmp: Ordering = a.sender_port_identity.cmp(b.sender_port_identity)
+    if s_cmp is .Less {
+        return .BetterByTopology
+    }
+    if s_cmp is .Greater {
+        return .WorseByTopology
+    }
+    let r_cmp: Ordering = cmp_u16(
+        a.receiver_port_identity.port_number,
+        b.receiver_port_identity.port_number,
+    )
+    if r_cmp is .Less {
+        return .BetterByTopology
+    }
+    if r_cmp is .Greater {
+        return .WorseByTopology
+    }
+    // Identical sender and receiver port:
+    // For local defaultDS (`D0` compared with itself, port_number == 0 and sender == receiver),
+    // return `Same`; for duplicate received foreign announces (port_number != 0), IEEE 1588 Fig. 35
+    // specifies `Error2`.
+    if a.sender_port_identity == a.receiver_port_identity
+        && a.receiver_port_identity.port_number == 0u16
+        && a.steps_removed == 0u16
+    {
+        .Same
+    } else {
+        .Error2
+    }
+}
+
+/// Runs the full IEEE 1588-2019 §9.3.4 Data Set Comparison Algorithm (Figures 34 & 35)
+/// comparing dataset `a` against dataset `b`. Zero heap allocations.
+pub fn bmca_compare(a: BmcaDataset, b: BmcaDataset) -> DatasetComparison {
+    if a.grandmaster_identity == b.grandmaster_identity {
+        bmca_compare_same_gm(a, b)
+    } else {
+        bmca_compare_different_gm(a, b)
+    }
+}
+
+/// Method alias for `bmca_compare(a, b)`.
+@inline(always)
+pub fn BmcaDataset.compare(a: BmcaDataset, b: BmcaDataset) -> DatasetComparison {
+    bmca_compare(a, b)
+}
+
+/// IEEE 1588-2019 §9.3.3 State Decision Code recommended for a port.
+@derive(Copy, Eq, Show)
+pub enum PortStateDecision {
+    /// `M1` / `M2`: port becomes `MASTER` using local `D0`.
+    MasterLocal
+    /// `M3`: port becomes `MASTER` propagating `E_best` (boundary clock).
+    MasterBoundary
+    /// `S1`: port becomes `SLAVE` synchronized to `E_best`.
+    Slave
+    /// `P1` / `P2`: port becomes `PASSIVE`.
+    Passive
+}
+
+/// Simplified IEEE 1588-2019 §9.3.3 Figure 33 State Decision Algorithm for a single port,
+/// given local `d0`, global best foreign dataset `e_best`, and this port's best foreign
+/// dataset `e_rbest`.
+pub fn bmca_recommend_state(
+    d0: BmcaDataset,
+    e_best: Option<BmcaDataset>,
+    e_rbest: Option<BmcaDataset>,
+    slave_only: bool,
+) -> PortStateDecision {
+    let .Some(eb) = e_best else {
+        return .MasterLocal
+    }
+    let d0_vs_eb: DatasetComparison = bmca_compare(d0, eb)
+    let is_class_1_to_127: bool = d0.grandmaster_clock_quality.clock_class < 128u8
+
+    if is_class_1_to_127 {
+        let .Some(erb) = e_rbest else {
+            return .MasterLocal
+        }
+        if bmca_compare(d0, erb).is_better() {
+            return .MasterLocal
+        }
+        return .Passive
+    }
+
+    if !slave_only && (d0_vs_eb.is_better() || d0_vs_eb is .Same) {
+        return .MasterLocal
+    }
+
+    let .Some(erb) = e_rbest else {
+        return .MasterBoundary
+    }
+    let eb_vs_erb: DatasetComparison = bmca_compare(eb, erb)
+    if eb_vs_erb is .Same | .Error2 {
+        return .Slave
+    }
+    if eb_vs_erb is .BetterByTopology {
+        return .Passive
+    }
+    if slave_only {
+        .Passive
+    } else {
+        .MasterBoundary
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. IEEE 1588-2019 §11.3 & §11.4 Exact 128-Bit Offset & Delay Math
+// ---------------------------------------------------------------------------
+
+/// Result of an End-to-End (E2E) delay-request/response measurement (IEEE 1588-2019 §11.3)
+/// in both exact whole nanoseconds (`Int128`) and exact `2^-16` ns scaled nanoseconds (`Int128`).
+@derive(Copy, Eq, Show)
+pub struct E2eMeasurement {
+    /// `meanPathDelay` in whole nanoseconds (truncated toward zero from scaled ns).
+    pub mean_path_delay_ns: Int128
+    /// `offsetFromMaster` (`slave_time - master_time`) in whole nanoseconds.
+    pub offset_from_master_ns: Int128
+    /// Exact `meanPathDelay` in `2^-16` ns units (`Q112.16`).
+    pub mean_path_delay_scaled_ns: Int128
+    /// Exact `offsetFromMaster` in `2^-16` ns units (`Q112.16`).
+    pub offset_from_master_scaled_ns: Int128
+}
+
+/// Computes IEEE 1588-2019 §11.3 End-to-End `meanPathDelay` and `offsetFromMaster`
+/// in exact 128-bit arithmetic:
+/// - `t1`: Master `Sync` egress timestamp (from `Sync` or `Follow_Up`)
+/// - `t2`: Slave `Sync` ingress timestamp
+/// - `t3`: Slave `Delay_Req` egress timestamp
+/// - `t4`: Master `Delay_Req` ingress timestamp (from `Delay_Resp`)
+/// - `corr_sync`, `corr_follow_up`, `corr_delay_resp`: header `correctionField` values (`ScaledNs`)
+///
+/// Formulas:
+/// - `t_ms = (t2 - t1) * 2^16 - corr_sync - corr_follow_up`
+/// - `t_sm = (t4 - t3) * 2^16 - corr_delay_resp`
+/// - `mean_path_delay_scaled_ns = (t_ms + t_sm) / 2`
+/// - `offset_from_master_scaled_ns = (t_ms - t_sm) / 2`
+pub fn compute_e2e_offset_delay(
+    t1: WireTimestamp,
+    t2: WireTimestamp,
+    t3: WireTimestamp,
+    t4: WireTimestamp,
+    corr_sync: ScaledNs,
+    corr_follow_up: ScaledNs,
+    corr_delay_resp: ScaledNs,
+) -> E2eMeasurement {
+    let dt_ms_ns: Int128 = t2.diff_nanos(t1)
+    let dt_sm_ns: Int128 = t4.diff_nanos(t3)
+
+    let c_sync_total: Int128 = Int128.from_i64(corr_sync.raw).add(Int128.from_i64(corr_follow_up.raw))
+    let c_dr: Int128 = Int128.from_i64(corr_delay_resp.raw)
+
+    let t_ms: Int128 = dt_ms_ns.shl16().sub(c_sync_total)
+    let t_sm: Int128 = dt_sm_ns.shl16().sub(c_dr)
+
+    let mean_path_delay_scaled_ns: Int128 = t_ms.add(t_sm).div_by_2_trunc()
+    let offset_from_master_scaled_ns: Int128 = t_ms.sub(t_sm).div_by_2_trunc()
+
+    E2eMeasurement {
+        mean_path_delay_ns: mean_path_delay_scaled_ns.div_by_65536_trunc(),
+        offset_from_master_ns: offset_from_master_scaled_ns.div_by_65536_trunc(),
+        mean_path_delay_scaled_ns,
+        offset_from_master_scaled_ns,
+    }
+}
+
+/// Result of a Peer-to-Peer (P2P) link delay measurement (IEEE 1588-2019 §11.4.3).
+@derive(Copy, Eq, Show)
+pub struct P2pMeasurement {
+    /// `meanLinkDelay` in whole nanoseconds.
+    pub mean_link_delay_ns: Int128
+    /// Exact `meanLinkDelay` in `2^-16` ns units (`Q112.16`).
+    pub mean_link_delay_scaled_ns: Int128
+}
+
+/// Computes IEEE 1588-2019 §11.4.3 Peer-to-Peer `meanLinkDelay` in exact 128-bit arithmetic:
+/// - `t1`: Requestor `Pdelay_Req` egress timestamp
+/// - `t2`: Responder `Pdelay_Req` ingress timestamp (from `Pdelay_Resp`; `0` in one-step mode)
+/// - `t3`: Responder `Pdelay_Resp` egress timestamp (from `Pdelay_Resp_Follow_Up`; `0` in one-step)
+/// - `t4`: Requestor `Pdelay_Resp` ingress timestamp
+/// - `corr_pdelay_resp`, `corr_pdelay_resp_follow_up`: header `correctionField` values (`ScaledNs`)
+///
+/// Formula:
+/// - `mean_link_delay_scaled_ns = (((t4 - t1) - (t3 - t2)) * 2^16 - corr_resp - corr_resp_fu) / 2`
+pub fn compute_p2p_link_delay(
+    t1: WireTimestamp,
+    t2: WireTimestamp,
+    t3: WireTimestamp,
+    t4: WireTimestamp,
+    corr_pdelay_resp: ScaledNs,
+    corr_pdelay_resp_follow_up: ScaledNs,
+) -> P2pMeasurement {
+    let total_ns: Int128 = t4.diff_nanos(t1)
+    let turnaround_ns: Int128 = t3.diff_nanos(t2)
+    let net_ns: Int128 = total_ns.sub(turnaround_ns)
+    let corr_total: Int128 = Int128.from_i64(corr_pdelay_resp.raw)
+        .add(Int128.from_i64(corr_pdelay_resp_follow_up.raw))
+    let mean_link_delay_scaled_ns: Int128 = net_ns.shl16().sub(corr_total).div_by_2_trunc()
+
+    P2pMeasurement {
+        mean_link_delay_ns: mean_link_delay_scaled_ns.div_by_65536_trunc(),
+        mean_link_delay_scaled_ns,
+    }
+}
+
+/// Computes P2P `offsetFromMaster` in exact `2^-16` ns scaled nanoseconds (IEEE 1588-2019 §11.2):
+/// `offset_scaled_ns = (t2 - t1) * 2^16 - corr_sync - corr_follow_up - mean_link_delay_scaled_ns`.
+pub fn compute_p2p_offset_from_master(
+    t1: WireTimestamp,
+    t2: WireTimestamp,
+    corr_sync: ScaledNs,
+    corr_follow_up: ScaledNs,
+    mean_link_delay_scaled_ns: Int128,
+) -> Int128 {
+    let dt_ns: Int128 = t2.diff_nanos(t1)
+    let corr_total: Int128 = Int128.from_i64(corr_sync.raw)
+        .add(Int128.from_i64(corr_follow_up.raw))
+    dt_ns.shl16().sub(corr_total).sub(mean_link_delay_scaled_ns)
+}

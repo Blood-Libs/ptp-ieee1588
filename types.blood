@@ -1,0 +1,1258 @@
+/// Core IEEE 1588-2008 / IEEE 1588-2019 (PTPv2 / PTPv2.1) and IEEE 802.1AS (gPTP)
+/// wire data types:
+/// - `Int128`: exact two's-complement 128-bit signed integer (for full 48-bit timestamp
+///   and Q48.16 sub-nanosecond arithmetic without overflow or floating-point drift)
+/// - `WireTimestamp`: 80-bit IEEE 1588 timestamp (48-bit BE seconds + 32-bit BE nanos < 10^9)
+/// - `ScaledNs`: 64-bit Q48.16 `TimeInterval` correction field (`2^-16` ns ticks)
+/// - `ClockIdentity`: 8-byte EUI-64 clock identifier + canonical `xx-xx-xx-xx-xx-xx-xx-xx` formatting
+/// - `PortIdentity`: 10-byte `(ClockIdentity, port_number: u16)`
+/// - `ClockAccuracy` & `ClockQuality`: IEEE 1588-2019 §7.6.2 clock quality descriptor
+/// - `TimeSource`: IEEE 1588-2019 §7.6.2.8 time source enumeration
+/// - `SdoId`: 12-bit major/minor SDO profile identifier (`0x000` default PTP, `0x100` gPTP)
+/// - `PtpVersion`: 4-bit major (`2`) + 4-bit minor (`0` = 1588-2008, `1` = 1588-2019)
+/// - `PtpFlags`: 16-bit header flag bitfield (all 13 standard IEEE 1588 flags)
+namespace ptp_ieee1588
+
+/// Number of nanoseconds per second (`1_000_000_000`).
+pub const NANOS_PER_SEC: u32 = 1_000_000_000u32
+/// Number of nanoseconds per second as `u64`.
+pub const NANOS_PER_SEC_U64: u64 = 1_000_000_000u64
+/// Maximum valid 48-bit timestamp seconds value (`2^48 - 1`).
+pub const MAX_TIMESTAMP_SECONDS: u64 = 0x0000_FFFF_FFFF_FFFFu64
+/// Maximum valid 12-bit `SdoId` value (`0x0FFF`).
+pub const MAX_SDO_ID: u16 = 0x0FFFu16
+/// Default IEEE 1588 profile `sdoId` (`0x000`).
+pub const SDO_ID_DEFAULT: u16 = 0x000u16
+/// IEEE 802.1AS gPTP profile `sdoId` (`majorSdoId = 1, minorSdoId = 0 -> 0x100`).
+pub const SDO_ID_GPTP: u16 = 0x100u16
+/// Fixed length of the common PTPv2 / PTPv2.1 header in bytes (`34`).
+pub const PTP_HEADER_LEN: u64 = 34u64
+/// Supported PTP major version (`2`).
+pub const PTP_VERSION_MAJOR_V2: u8 = 2u8
+/// IEEE 1588-2008 minor version (`0`).
+pub const PTP_VERSION_MINOR_V2_0: u8 = 0u8
+/// IEEE 1588-2019 minor version (`1`).
+pub const PTP_VERSION_MINOR_V2_1: u8 = 1u8
+/// Sentinel `ScaledNs` value indicating correction too large (`0x7FFF_FFFF_FFFF_FFFF`).
+pub const SCALED_NS_TOO_LARGE: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+
+// ---------------------------------------------------------------------------
+// 1. Int128 — Exact Two's-Complement Signed 128-Bit Integer (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Exact signed 128-bit two's-complement integer (`hi * 2^64 + lo`).
+///
+/// Used by `WireTimestamp.to_nanos_i128` / `from_nanos_i128` and the E2E/P2P
+/// delay & offset formulas so full 48-bit timestamps (`< 2^48 * 10^9 ≈ 2^78` ns)
+/// and Q48.16 sub-nanosecond corrections never overflow or lose precision.
+@derive(Copy, Eq, Show)
+pub struct Int128 {
+    pub hi: i64
+    pub lo: u64
+}
+
+/// Returns `0` as `Int128`.
+@inline(always)
+pub fn Int128.zero() -> Int128 {
+    Int128 { hi: 0i64, lo: 0u64 }
+}
+
+/// Constructs an `Int128` directly from its signed high 64 bits and unsigned low 64 bits.
+@inline(always)
+pub fn Int128.from_parts(hi: i64, lo: u64) -> Int128 {
+    Int128 { hi, lo }
+}
+
+/// Sign-extends an `i64` into an `Int128`.
+@inline(always)
+pub fn Int128.from_i64(v: i64) -> Int128 {
+    let hi: i64 = if v < 0i64 { -1i64 } else { 0i64 }
+    Int128 { hi, lo: v.to_u64() }
+}
+
+/// Zero-extends a `u64` into a non-negative `Int128`.
+@inline(always)
+pub fn Int128.from_u64(v: u64) -> Int128 {
+    Int128 { hi: 0i64, lo: v }
+}
+
+/// Returns `true` if `v == 0`.
+@inline(always)
+pub fn Int128.is_zero(v: Int128) -> bool {
+    v.hi == 0i64 && v.lo == 0u64
+}
+
+/// Returns `true` if `v < 0`.
+@inline(always)
+pub fn Int128.is_neg(v: Int128) -> bool {
+    v.hi < 0i64
+}
+
+/// Wrapping two's-complement negation (`-v`).
+@inline(always)
+@overflow(wrap)
+pub fn Int128.neg(v: Int128) -> Int128 {
+    let inv_lo: u64 = v.lo ^ std.u64.MAX
+    let inv_hi: u64 = v.hi.to_u64() ^ std.u64.MAX
+    let new_lo: u64 = inv_lo + 1u64
+    let carry: u64 = if new_lo == 0u64 { 1u64 } else { 0u64 }
+    Int128 { hi: (inv_hi + carry).to_i64(), lo: new_lo }
+}
+
+/// Wrapping two's-complement addition (`a + b`).
+@inline(always)
+@overflow(wrap)
+pub fn Int128.add(a: Int128, b: Int128) -> Int128 {
+    let lo: u64 = a.lo + b.lo
+    let carry: u64 = if lo < a.lo { 1u64 } else { 0u64 }
+    let hi: i64 = (a.hi.to_u64() + b.hi.to_u64() + carry).to_i64()
+    Int128 { hi, lo }
+}
+
+/// Wrapping two's-complement subtraction (`a - b`).
+@inline(always)
+@overflow(wrap)
+pub fn Int128.sub(a: Int128, b: Int128) -> Int128 {
+    let lo: u64 = a.lo - b.lo
+    let borrow: u64 = if a.lo < b.lo { 1u64 } else { 0u64 }
+    let hi: i64 = (a.hi.to_u64() - b.hi.to_u64() - borrow).to_i64()
+    Int128 { hi, lo }
+}
+
+/// Exact 64×64 -> 128-bit unsigned multiplication returning a non-negative `Int128`
+/// (exact whenever `a * b < 2^127`, which always holds for 48-bit timestamps × 10^9).
+@overflow(wrap)
+pub fn Int128.mul_u64_u64(a: u64, b: u64) -> Int128 {
+    let a_lo: u64 = a & 0xFFFF_FFFFu64
+    let a_hi: u64 = a >> 32u64
+    let b_lo: u64 = b & 0xFFFF_FFFFu64
+    let b_hi: u64 = b >> 32u64
+
+    let p0: u64 = a_lo * b_lo
+    let p1: u64 = a_lo * b_hi
+    let p2: u64 = a_hi * b_lo
+    let p3: u64 = a_hi * b_hi
+
+    let mid1: u64 = (p0 >> 32u64) + (p1 & 0xFFFF_FFFFu64) + (p2 & 0xFFFF_FFFFu64)
+    let lo: u64 = (p0 & 0xFFFF_FFFFu64) | (mid1 << 32u64)
+    let hi: u64 = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid1 >> 32u64)
+    Int128 { hi: hi.to_i64(), lo }
+}
+
+/// Shifts `v` left by 16 bits (`v * 65536`), converting whole nanoseconds to `2^-16` ns.
+@inline(always)
+@overflow(wrap)
+pub fn Int128.shl16(v: Int128) -> Int128 {
+    let hi_u: u64 = (v.hi.to_u64() << 16u64) | (v.lo >> 48u64)
+    let lo: u64 = v.lo << 16u64
+    Int128 { hi: hi_u.to_i64(), lo }
+}
+
+/// Arithmetic right shift by 1 bit (`floor(v / 2)`).
+@inline(always)
+@overflow(wrap)
+pub fn Int128.ashr1(v: Int128) -> Int128 {
+    let low_from_hi: u64 = (v.hi.to_u64() & 1u64) << 63u64
+    let lo: u64 = (v.lo >> 1u64) | low_from_hi
+    let hi: i64 = v.hi >> 1i64
+    Int128 { hi, lo }
+}
+
+/// Arithmetic right shift by 16 bits (`floor(v / 65536)`).
+@inline(always)
+@overflow(wrap)
+pub fn Int128.ashr16(v: Int128) -> Int128 {
+    let low_from_hi: u64 = (v.hi.to_u64() & 0xFFFFu64) << 48u64
+    let lo: u64 = (v.lo >> 16u64) | low_from_hi
+    let hi: i64 = v.hi >> 16i64
+    Int128 { hi, lo }
+}
+
+/// Signed division by 2 rounding toward zero (matches Rust `i128 / 2`).
+@inline(always)
+pub fn Int128.div_by_2_trunc(v: Int128) -> Int128 {
+    if v.hi < 0i64 {
+        v.neg().ashr1().neg()
+    } else {
+        v.ashr1()
+    }
+}
+
+/// Signed division by `65536` (`2^16`) rounding toward zero (matches Rust `i128 / 65536`).
+@inline(always)
+pub fn Int128.div_by_65536_trunc(v: Int128) -> Int128 {
+    if v.hi < 0i64 {
+        v.neg().ashr16().neg()
+    } else {
+        v.ashr16()
+    }
+}
+
+/// Signed ordering comparison of two `Int128` values.
+@inline(always)
+pub fn Int128.cmp(a: Int128, b: Int128) -> Ordering {
+    if a.hi < b.hi {
+        return .Less
+    }
+    if a.hi > b.hi {
+        return .Greater
+    }
+    if a.lo < b.lo {
+        .Less
+    } else if a.lo > b.lo {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Narrowing conversion to `i64`, failing with `IntegerOverflow` if out of `i64` range.
+@inline(always)
+pub fn Int128.to_i64_checked(v: Int128) -> i64 fails { PtpError } {
+    let signed_lo: i64 = v.lo.to_i64()
+    let expected_hi: i64 = if signed_lo < 0i64 { -1i64 } else { 0i64 }
+    if v.hi != expected_hi {
+        fail .IntegerOverflow
+    }
+    signed_lo
+}
+
+/// Lossy conversion to `f64` (exact for magnitudes up to `2^53`).
+pub fn Int128.to_f64(v: Int128) -> f64 {
+    // 2^64 = 18446744073709551616.0
+    let two64: f64 = 18446744073709551616.0f64
+    v.hi.to_f64() * two64 + v.lo.to_f64()
+}
+
+/// Divides a non-negative `Int128` (`v.hi >= 0`) by a 32-bit positive divisor `d`
+/// using exact 32-bit limb long division, returning `(quotient_u64, remainder_u32)`.
+/// Fails with `IntegerOverflow` if `v < 0`, `d == 0`, or quotient exceeds `u64::MAX`.
+pub fn Int128.div_rem_u32_nonneg(v: Int128, d: u32) -> (u64, u32) fails { PtpError } {
+    if v.hi < 0i64 || d == 0u32 {
+        fail .IntegerOverflow
+    }
+    let du: u64 = d.to_u64()
+    let hi_u: u64 = v.hi.to_u64()
+    if hi_u >= du {
+        fail .IntegerOverflow
+    }
+    // Split 128-bit value into four 32-bit limbs: [w3, w2, w1, w0]
+    let w3: u64 = hi_u >> 32u64
+    let w2: u64 = hi_u & 0xFFFF_FFFFu64
+    let w1: u64 = v.lo >> 32u64
+    let w0: u64 = v.lo & 0xFFFF_FFFFu64
+
+    // Since hi_u < du <= 2^32 - 1, w3 == 0 and w2 < du, so r starts at w2.
+    let r: u64 = (w3 << 32u64) | w2
+    let n1: u64 = (r << 32u64) | w1
+    let q1: u64 = n1 / du
+    let r1: u64 = n1 % du
+    let n0: u64 = (r1 << 32u64) | w0
+    let q0: u64 = n0 / du
+    let r0: u64 = n0 % du
+    ((q1 << 32u64) | q0, r0.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// 2. WireTimestamp — 80-bit IEEE 1588 Timestamp
+// ---------------------------------------------------------------------------
+
+/// 80-bit IEEE 1588-2019 §5.3.3 `Timestamp`: 48-bit big-endian seconds (`< 2^48`)
+/// and 32-bit big-endian nanoseconds (`< 1_000_000_000`).
+@derive(Copy, Eq, Show)
+pub struct WireTimestamp {
+    pub seconds: u64
+    pub nanos: u32
+}
+
+/// Returns the PTP epoch timestamp (`0s, 0ns`).
+@inline(always)
+pub fn WireTimestamp.zero() -> WireTimestamp {
+    WireTimestamp { seconds: 0u64, nanos: 0u32 }
+}
+
+/// Constructs a validated `WireTimestamp`, enforcing `seconds < 2^48` and `nanos < 10^9`.
+@inline(always)
+pub fn WireTimestamp.new(seconds: u64, nanos: u32) -> WireTimestamp fails { PtpError } {
+    if seconds > MAX_TIMESTAMP_SECONDS {
+        fail .InvalidTimestampSeconds { seconds }
+    }
+    if nanos >= NANOS_PER_SEC {
+        fail .InvalidTimestampNanos { nanos }
+    }
+    WireTimestamp { seconds, nanos }
+}
+
+/// Parses an 80-bit big-endian `WireTimestamp` at `buf[at..at+10]`.
+@inline(always)
+pub fn WireTimestamp.parse_at(buf: [u8], at: u64) -> WireTimestamp fails { PtpError } {
+    let end: u64 = checked_add_u64(at, 10u64)?
+    if end > buf.len() {
+        fail .Truncated { needed: end, available: buf.len() }
+    }
+    let seconds: u64 = read_u48_be(buf, at)
+    let nanos: u32 = read_u32_be(buf, at + 6u64)
+    if nanos >= NANOS_PER_SEC {
+        fail .InvalidTimestampNanos { nanos }
+    }
+    WireTimestamp { seconds, nanos }
+}
+
+/// Parses an 80-bit big-endian `WireTimestamp` from the start of `buf`.
+@inline(always)
+pub fn WireTimestamp.parse(buf: [u8]) -> WireTimestamp fails { PtpError } {
+    WireTimestamp.parse_at(buf, 0u64)?
+}
+
+/// Validates and serializes a `WireTimestamp` into `dst[at..at+10]`.
+@inline(always)
+pub fn WireTimestamp.write_slice(t: WireTimestamp, mut dst: [u8], at: u64) fails { PtpError } {
+    if t.seconds > MAX_TIMESTAMP_SECONDS {
+        fail .InvalidTimestampSeconds { seconds: t.seconds }
+    }
+    if t.nanos >= NANOS_PER_SEC {
+        fail .InvalidTimestampNanos { nanos: t.nanos }
+    }
+    let end: u64 = checked_add_u64(at, 10u64)?
+    if end > dst.len() {
+        fail .BufferTooSmall { needed: end, available: dst.len() }
+    }
+    store_u48_be(mut dst, at, t.seconds)
+    store_u32_be(mut dst, at + 6u64, t.nanos)
+}
+
+/// Appends a `WireTimestamp` (10 bytes BE) to `out` after validation.
+@inline(always)
+pub fn WireTimestamp.push_bytes(t: WireTimestamp, mut out: std.bytes.Bytes) fails { PtpError } {
+    if t.seconds > MAX_TIMESTAMP_SECONDS {
+        fail .InvalidTimestampSeconds { seconds: t.seconds }
+    }
+    if t.nanos >= NANOS_PER_SEC {
+        fail .InvalidTimestampNanos { nanos: t.nanos }
+    }
+    out.push_u16_be(((t.seconds >> 32u64) & 0xFFFFu64).to_u16())
+    out.push_u32_be((t.seconds & 0xFFFF_FFFFu64).to_u32())
+    out.push_u32_be(t.nanos)
+}
+
+/// Converts `t` to exact total nanoseconds since the PTP epoch as `Int128`.
+@inline(always)
+pub fn WireTimestamp.to_nanos_i128(t: WireTimestamp) -> Int128 {
+    Int128.mul_u64_u64(t.seconds, NANOS_PER_SEC_U64).add(Int128.from_u64(t.nanos.to_u64()))
+}
+
+/// Constructs a `WireTimestamp` from an exact non-negative `Int128` nanosecond count.
+pub fn WireTimestamp.from_nanos_i128(ns: Int128) -> WireTimestamp fails { PtpError } {
+    if ns.is_neg() {
+        fail .InvalidTimestampSeconds { seconds: std.u64.MAX }
+    }
+    let (secs, nanos): (u64, u32) = ns.div_rem_u32_nonneg(NANOS_PER_SEC)?
+    WireTimestamp.new(secs, nanos)?
+}
+
+/// Exact signed difference `a - b` in nanoseconds as `Int128`.
+@inline(always)
+pub fn WireTimestamp.diff_nanos(a: WireTimestamp, b: WireTimestamp) -> Int128 {
+    a.to_nanos_i128().sub(b.to_nanos_i128())
+}
+
+/// Adds a signed `Int128` nanosecond delta to `t`, failing if the result underflows `< 0`
+/// or overflows the 48-bit seconds field.
+pub fn WireTimestamp.checked_add_nanos(t: WireTimestamp, delta_ns: Int128) -> WireTimestamp fails { PtpError } {
+    WireTimestamp.from_nanos_i128(t.to_nanos_i128().add(delta_ns))?
+}
+
+/// Adds unsigned `(seconds, nanos)` to `t` with carry normalization and 48-bit bounds check.
+pub fn WireTimestamp.checked_add(t: WireTimestamp, add_secs: u64, add_nanos: u32) -> WireTimestamp fails { PtpError } {
+    if add_nanos >= NANOS_PER_SEC {
+        fail .InvalidTimestampNanos { nanos: add_nanos }
+    }
+    let nsum: u64 = t.nanos.to_u64() + add_nanos.to_u64()
+    let carry: u64 = if nsum >= NANOS_PER_SEC_U64 { 1u64 } else { 0u64 }
+    let final_nanos: u32 = if carry == 1u64 { (nsum - NANOS_PER_SEC_U64).to_u32() } else { nsum.to_u32() }
+    let s1: u64 = checked_add_u64(t.seconds, add_secs)?
+    let final_secs: u64 = checked_add_u64(s1, carry)?
+    WireTimestamp.new(final_secs, final_nanos)?
+}
+
+/// Chronological comparison of two `WireTimestamp`s.
+@inline(always)
+pub fn WireTimestamp.cmp(a: WireTimestamp, b: WireTimestamp) -> Ordering {
+    if a.seconds < b.seconds {
+        return .Less
+    }
+    if a.seconds > b.seconds {
+        return .Greater
+    }
+    if a.nanos < b.nanos {
+        .Less
+    } else if a.nanos > b.nanos {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. ScaledNs — 64-bit Q48.16 TimeInterval / correctionField
+// ---------------------------------------------------------------------------
+
+/// IEEE 1588-2019 §5.3.2 `TimeInterval` (Q48.16 signed fixed-point nanoseconds).
+///
+/// Each unit of `raw` equals `2^-16` ns (`1 / 65536` ns ≈ `15.2588` femtoseconds).
+@derive(Copy, Eq, Show)
+pub struct ScaledNs {
+    pub raw: i64
+}
+
+/// Returns a zero `ScaledNs`.
+@inline(always)
+pub fn ScaledNs.zero() -> ScaledNs {
+    ScaledNs { raw: 0i64 }
+}
+
+/// Wraps a raw Q48.16 `i64` tick value.
+@inline(always)
+pub fn ScaledNs.from_raw(raw: i64) -> ScaledNs {
+    ScaledNs { raw }
+}
+
+/// Returns the underlying signed Q48.16 tick value.
+@inline(always)
+pub fn ScaledNs.raw(s: ScaledNs) -> i64 {
+    s.raw
+}
+
+/// Returns `true` if `s` equals the IEEE 1588-2019 "correction too large" sentinel (`i64::MAX`).
+@inline(always)
+pub fn ScaledNs.is_too_large(s: ScaledNs) -> bool {
+    s.raw == SCALED_NS_TOO_LARGE
+}
+
+/// Constructs a `ScaledNs` from whole signed nanoseconds, failing if `ns` overflows signed 48-bit.
+@inline(always)
+pub fn ScaledNs.from_nanos_i64(nanos: i64) -> ScaledNs fails { PtpError } {
+    // Valid range: [-2^47, 2^47 - 1]
+    let min_ns: i64 = -140_737_488_355_328i64
+    let max_ns: i64 = 140_737_488_355_327i64
+    if nanos < min_ns || nanos > max_ns {
+        fail .InvalidScaledNs
+    }
+    ScaledNs { raw: nanos * 65536i64 }
+}
+
+/// Constructs a `ScaledNs` from floating-point nanoseconds (rejects NaN and out-of-range values).
+pub fn ScaledNs.from_nanos(nanos: f64) -> ScaledNs fails { PtpError } {
+    // NaN check: `nanos != nanos`
+    if nanos != nanos {
+        fail .InvalidScaledNs
+    }
+    let ticks: f64 = nanos * 65536.0f64
+    let max_f: f64 = 9223372036854775808.0f64 // 2^63
+    let min_f: f64 = -9223372036854775808.0f64 // -2^63
+    if ticks != ticks || ticks >= max_f || ticks < min_f {
+        fail .InvalidScaledNs
+    }
+    ScaledNs { raw: ticks.to_i64() }
+}
+
+/// Converts `s` to floating-point nanoseconds (`raw / 65536.0`).
+@inline(always)
+pub fn ScaledNs.to_nanos_f64(s: ScaledNs) -> f64 {
+    s.raw.to_f64() / 65536.0f64
+}
+
+/// Converts `s` to whole nanoseconds truncated toward zero (`raw / 65536`).
+@inline(always)
+pub fn ScaledNs.to_nanos_trunc(s: ScaledNs) -> i64 {
+    s.raw / 65536i64
+}
+
+/// Returns the sub-nanosecond fractional remainder in `2^-16` ns ticks (`-65535..=65535`).
+@inline(always)
+pub fn ScaledNs.sub_nanos_frac(s: ScaledNs) -> i32 {
+    (s.raw % 65536i64).to_i32()
+}
+
+/// Checked addition of two `ScaledNs` values.
+@inline(always)
+pub fn ScaledNs.checked_add(a: ScaledNs, b: ScaledNs) -> ScaledNs fails { PtpError } {
+    let sum: Int128 = Int128.from_i64(a.raw).add(Int128.from_i64(b.raw))
+    ScaledNs { raw: sum.to_i64_checked()? }
+}
+
+/// Checked subtraction of two `ScaledNs` values (`a - b`).
+@inline(always)
+pub fn ScaledNs.checked_sub(a: ScaledNs, b: ScaledNs) -> ScaledNs fails { PtpError } {
+    let diff: Int128 = Int128.from_i64(a.raw).sub(Int128.from_i64(b.raw))
+    ScaledNs { raw: diff.to_i64_checked()? }
+}
+
+/// Parses an 8-byte big-endian `ScaledNs` at `buf[at..at+8]`.
+@inline(always)
+pub fn ScaledNs.parse_at(buf: [u8], at: u64) -> ScaledNs fails { PtpError } {
+    let end: u64 = checked_add_u64(at, 8u64)?
+    if end > buf.len() {
+        fail .Truncated { needed: end, available: buf.len() }
+    }
+    ScaledNs { raw: read_i64_be(buf, at) }
+}
+
+/// Serializes `s` into `dst[at..at+8]`.
+@inline(always)
+pub fn ScaledNs.write_slice(s: ScaledNs, mut dst: [u8], at: u64) fails { PtpError } {
+    let end: u64 = checked_add_u64(at, 8u64)?
+    if end > dst.len() {
+        fail .BufferTooSmall { needed: end, available: dst.len() }
+    }
+    store_i64_be(mut dst, at, s.raw)
+}
+
+/// Appends `s` (8 bytes BE) to `out`.
+@inline(always)
+pub fn ScaledNs.push_bytes(s: ScaledNs, mut out: std.bytes.Bytes) {
+    out.push_u64_be(s.raw.to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// 4. ClockIdentity & PortIdentity
+// ---------------------------------------------------------------------------
+
+/// 8-byte EUI-64 IEEE 1588-2019 §7.5.2.2.2 `ClockIdentity`.
+@derive(Copy, Eq, Show)
+pub struct ClockIdentity {
+    pub bytes: [u8; 8]
+}
+
+/// Returns the all-zero `ClockIdentity`.
+@inline(always)
+pub fn ClockIdentity.zero() -> ClockIdentity {
+    ClockIdentity { bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+}
+
+/// Returns the all-ones wildcard `ClockIdentity` (`FF-FF-FF-FF-FF-FF-FF-FF`).
+@inline(always)
+pub fn ClockIdentity.all_ones() -> ClockIdentity {
+    ClockIdentity { bytes: [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8] }
+}
+
+/// Wraps an 8-byte array as a `ClockIdentity`.
+@inline(always)
+pub fn ClockIdentity.from_bytes(bytes: [u8; 8]) -> ClockIdentity {
+    ClockIdentity { bytes }
+}
+
+/// Builds a `ClockIdentity` from a big-endian `u64`.
+@inline(always)
+pub fn ClockIdentity.from_u64_be(v: u64) -> ClockIdentity {
+    ClockIdentity {
+        bytes: [
+            ((v >> 56u64) & 0xFFu64).to_u8(),
+            ((v >> 48u64) & 0xFFu64).to_u8(),
+            ((v >> 40u64) & 0xFFu64).to_u8(),
+            ((v >> 32u64) & 0xFFu64).to_u8(),
+            ((v >> 24u64) & 0xFFu64).to_u8(),
+            ((v >> 16u64) & 0xFFu64).to_u8(),
+            ((v >> 8u64) & 0xFFu64).to_u8(),
+            (v & 0xFFu64).to_u8(),
+        ],
+    }
+}
+
+/// Converts a `ClockIdentity` to its big-endian `u64` representation (lexicographic key).
+@inline(always)
+pub fn ClockIdentity.to_u64_be(c: ClockIdentity) -> u64 {
+    (c.bytes[0u64].to_u64() << 56u64)
+        | (c.bytes[1u64].to_u64() << 48u64)
+        | (c.bytes[2u64].to_u64() << 40u64)
+        | (c.bytes[3u64].to_u64() << 32u64)
+        | (c.bytes[4u64].to_u64() << 24u64)
+        | (c.bytes[5u64].to_u64() << 16u64)
+        | (c.bytes[6u64].to_u64() << 8u64)
+        | c.bytes[7u64].to_u64()
+}
+
+/// Derives an IEEE 1588-2019 §7.5.2.2.2 EUI-64 `ClockIdentity` from a 6-byte MAC address
+/// by inserting `0xFF, 0xFE` between bytes 2 and 3.
+@inline(always)
+pub fn ClockIdentity.from_mac_eui48(mac: [u8; 6]) -> ClockIdentity {
+    ClockIdentity {
+        bytes: [mac[0u64], mac[1u64], mac[2u64], 0xFFu8, 0xFEu8, mac[3u64], mac[4u64], mac[5u64]],
+    }
+}
+
+/// Derives a zero-padded `ClockIdentity` from a 6-byte MAC address (`[m0..m5, 0, 0]`,
+/// matching `statime_wire_ptp::ClockIdentity::from_mac_address`).
+@inline(always)
+pub fn ClockIdentity.from_mac_padded(mac: [u8; 6]) -> ClockIdentity {
+    ClockIdentity {
+        bytes: [mac[0u64], mac[1u64], mac[2u64], mac[3u64], mac[4u64], mac[5u64], 0u8, 0u8],
+    }
+}
+
+/// Returns `true` if all 8 bytes equal `0xFF`.
+@inline(always)
+pub fn ClockIdentity.is_all_ones(c: ClockIdentity) -> bool {
+    c.to_u64_be() == std.u64.MAX
+}
+
+/// Lexicographic unsigned byte comparison (used by IEEE 1588-2019 BMCA §9.3.4).
+@inline(always)
+pub fn ClockIdentity.cmp(a: ClockIdentity, b: ClockIdentity) -> Ordering {
+    let av: u64 = a.to_u64_be()
+    let bv: u64 = b.to_u64_be()
+    if av < bv {
+        .Less
+    } else if av > bv {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Parses an 8-byte `ClockIdentity` at `buf[at..at+8]`.
+@inline(always)
+pub fn ClockIdentity.parse_at(buf: [u8], at: u64) -> ClockIdentity fails { PtpError } {
+    let end: u64 = checked_add_u64(at, 8u64)?
+    if end > buf.len() {
+        fail .Truncated { needed: end, available: buf.len() }
+    }
+    ClockIdentity {
+        bytes: [
+            buf[at],
+            buf[at + 1u64],
+            buf[at + 2u64],
+            buf[at + 3u64],
+            buf[at + 4u64],
+            buf[at + 5u64],
+            buf[at + 6u64],
+            buf[at + 7u64],
+        ],
+    }
+}
+
+/// Serializes `c` into `dst[at..at+8]`.
+@inline(always)
+pub fn ClockIdentity.write_slice(c: ClockIdentity, mut dst: [u8], at: u64) fails { PtpError } {
+    let end: u64 = checked_add_u64(at, 8u64)?
+    if end > dst.len() {
+        fail .BufferTooSmall { needed: end, available: dst.len() }
+    }
+    dst[at] = c.bytes[0u64]
+    dst[at + 1u64] = c.bytes[1u64]
+    dst[at + 2u64] = c.bytes[2u64]
+    dst[at + 3u64] = c.bytes[3u64]
+    dst[at + 4u64] = c.bytes[4u64]
+    dst[at + 5u64] = c.bytes[5u64]
+    dst[at + 6u64] = c.bytes[6u64]
+    dst[at + 7u64] = c.bytes[7u64]
+}
+
+/// Appends `c` (8 bytes) to `out`.
+@inline(always)
+pub fn ClockIdentity.push_bytes(c: ClockIdentity, mut out: std.bytes.Bytes) {
+    out.push_u64_be(c.to_u64_be())
+}
+
+@inline(always)
+priv fn hex_nibble_lower(n: u8) -> u8 {
+    let d: u8 = n & 0x0Fu8
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+/// Formats `c` as canonical hyphenated lowercase EUI-64 hex (`xx-xx-xx-xx-xx-xx-xx-xx`).
+pub fn ClockIdentity.format(c: ClockIdentity) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(23u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if i > 0u64 {
+            out.push_byte(45u8) // '-'
+        }
+        let b: u8 = c.bytes[i]
+        out.push_byte(hex_nibble_lower(b >> 4u8))
+        out.push_byte(hex_nibble_lower(b & 0x0Fu8))
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// 10-byte IEEE 1588-2019 §5.3.5 `PortIdentity` (`ClockIdentity` + 16-bit port number).
+@derive(Copy, Eq, Show)
+pub struct PortIdentity {
+    pub clock_identity: ClockIdentity
+    pub port_number: u16
+}
+
+/// Returns the all-zero `PortIdentity`.
+@inline(always)
+pub fn PortIdentity.zero() -> PortIdentity {
+    PortIdentity { clock_identity: ClockIdentity.zero(), port_number: 0u16 }
+}
+
+/// Constructs a `PortIdentity` from `clock_identity` and `port_number`.
+@inline(always)
+pub fn PortIdentity.new(clock_identity: ClockIdentity, port_number: u16) -> PortIdentity {
+    PortIdentity { clock_identity, port_number }
+}
+
+/// Returns the wildcard "all ports / all clocks" `PortIdentity` (`FF-..-FF`, `0xFFFF`).
+@inline(always)
+pub fn PortIdentity.all_ports() -> PortIdentity {
+    PortIdentity { clock_identity: ClockIdentity.all_ones(), port_number: 0xFFFFu16 }
+}
+
+/// Returns `true` if `p` matches the wildcard all-ports identity.
+@inline(always)
+pub fn PortIdentity.is_all_ports(p: PortIdentity) -> bool {
+    p.clock_identity.is_all_ones() && p.port_number == 0xFFFFu16
+}
+
+/// Lexicographic comparison (`clock_identity` first, then `port_number`).
+@inline(always)
+pub fn PortIdentity.cmp(a: PortIdentity, b: PortIdentity) -> Ordering {
+    let c: Ordering = a.clock_identity.cmp(b.clock_identity)
+    if !(c is .Equal) {
+        return c
+    }
+    if a.port_number < b.port_number {
+        .Less
+    } else if a.port_number > b.port_number {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Parses a 10-byte `PortIdentity` at `buf[at..at+10]`.
+@inline(always)
+pub fn PortIdentity.parse_at(buf: [u8], at: u64) -> PortIdentity fails { PtpError } {
+    let end: u64 = checked_add_u64(at, 10u64)?
+    if end > buf.len() {
+        fail .Truncated { needed: end, available: buf.len() }
+    }
+    let cid: ClockIdentity = ClockIdentity.parse_at(buf, at)?
+    let port_number: u16 = read_u16_be(buf, at + 8u64)
+    PortIdentity { clock_identity: cid, port_number }
+}
+
+/// Serializes `p` into `dst[at..at+10]`.
+@inline(always)
+pub fn PortIdentity.write_slice(p: PortIdentity, mut dst: [u8], at: u64) fails { PtpError } {
+    let end: u64 = checked_add_u64(at, 10u64)?
+    if end > dst.len() {
+        fail .BufferTooSmall { needed: end, available: dst.len() }
+    }
+    p.clock_identity.write_slice(mut dst, at)?
+    store_u16_be(mut dst, at + 8u64, p.port_number)
+}
+
+/// Appends `p` (10 bytes) to `out`.
+@inline(always)
+pub fn PortIdentity.push_bytes(p: PortIdentity, mut out: std.bytes.Bytes) {
+    p.clock_identity.push_bytes(mut out)
+    out.push_u16_be(p.port_number)
+}
+
+/// Formats `p` as `xx-xx-xx-xx-xx-xx-xx-xx/<port_number>`.
+pub fn PortIdentity.format(p: PortIdentity) -> str {
+    let s: str = p.clock_identity.format()
+    s.push("/")
+    std.text.push_u64(mut s, p.port_number.to_u64())
+    s
+}
+
+// ---------------------------------------------------------------------------
+// 5. ClockAccuracy & ClockQuality
+// ---------------------------------------------------------------------------
+
+/// IEEE 1588-2019 Table 6 `clockAccuracy` wire codes.
+pub const CLOCK_ACCURACY_PS1: u8 = 0x17u8
+pub const CLOCK_ACCURACY_PS2_5: u8 = 0x18u8
+pub const CLOCK_ACCURACY_PS10: u8 = 0x19u8
+pub const CLOCK_ACCURACY_PS25: u8 = 0x1Au8
+pub const CLOCK_ACCURACY_PS100: u8 = 0x1Bu8
+pub const CLOCK_ACCURACY_PS250: u8 = 0x1Cu8
+pub const CLOCK_ACCURACY_NS1: u8 = 0x1Du8
+pub const CLOCK_ACCURACY_NS2_5: u8 = 0x1Eu8
+pub const CLOCK_ACCURACY_NS10: u8 = 0x1Fu8
+pub const CLOCK_ACCURACY_NS25: u8 = 0x20u8
+pub const CLOCK_ACCURACY_NS100: u8 = 0x21u8
+pub const CLOCK_ACCURACY_NS250: u8 = 0x22u8
+pub const CLOCK_ACCURACY_US1: u8 = 0x23u8
+pub const CLOCK_ACCURACY_US2_5: u8 = 0x24u8
+pub const CLOCK_ACCURACY_US10: u8 = 0x25u8
+pub const CLOCK_ACCURACY_US25: u8 = 0x26u8
+pub const CLOCK_ACCURACY_US100: u8 = 0x27u8
+pub const CLOCK_ACCURACY_US250: u8 = 0x28u8
+pub const CLOCK_ACCURACY_MS1: u8 = 0x29u8
+pub const CLOCK_ACCURACY_MS2_5: u8 = 0x2Au8
+pub const CLOCK_ACCURACY_MS10: u8 = 0x2Bu8
+pub const CLOCK_ACCURACY_MS25: u8 = 0x2Cu8
+pub const CLOCK_ACCURACY_MS100: u8 = 0x2Du8
+pub const CLOCK_ACCURACY_MS250: u8 = 0x2Eu8
+pub const CLOCK_ACCURACY_S1: u8 = 0x2Fu8
+pub const CLOCK_ACCURACY_S10: u8 = 0x30u8
+pub const CLOCK_ACCURACY_SGT10: u8 = 0x31u8
+pub const CLOCK_ACCURACY_UNKNOWN: u8 = 0xFEu8
+
+/// Symbolic IEEE 1588-2019 Table 6 clock accuracy classes.
+@derive(Copy, Eq, Show)
+pub enum ClockAccuracy {
+    Ps1
+    Ps2_5
+    Ps10
+    Ps25
+    Ps100
+    Ps250
+    Ns1
+    Ns2_5
+    Ns10
+    Ns25
+    Ns100
+    Ns250
+    Us1
+    Us2_5
+    Us10
+    Us25
+    Us100
+    Us250
+    Ms1
+    Ms2_5
+    Ms10
+    Ms25
+    Ms100
+    Ms250
+    S1
+    S10
+    SGt10
+    ProfileSpecific { pub offset: u8 }
+    Unknown
+    Reserved { pub raw: u8 }
+}
+
+/// Decodes a raw `u8` accuracy byte into a symbolic `ClockAccuracy`.
+pub fn ClockAccuracy.from_u8(v: u8) -> ClockAccuracy {
+    match v {
+        0x17u8 => .Ps1,
+        0x18u8 => .Ps2_5,
+        0x19u8 => .Ps10,
+        0x1Au8 => .Ps25,
+        0x1Bu8 => .Ps100,
+        0x1Cu8 => .Ps250,
+        0x1Du8 => .Ns1,
+        0x1Eu8 => .Ns2_5,
+        0x1Fu8 => .Ns10,
+        0x20u8 => .Ns25,
+        0x21u8 => .Ns100,
+        0x22u8 => .Ns250,
+        0x23u8 => .Us1,
+        0x24u8 => .Us2_5,
+        0x25u8 => .Us10,
+        0x26u8 => .Us25,
+        0x27u8 => .Us100,
+        0x28u8 => .Us250,
+        0x29u8 => .Ms1,
+        0x2Au8 => .Ms2_5,
+        0x2Bu8 => .Ms10,
+        0x2Cu8 => .Ms25,
+        0x2Du8 => .Ms100,
+        0x2Eu8 => .Ms250,
+        0x2Fu8 => .S1,
+        0x30u8 => .S10,
+        0x31u8 => .SGt10,
+        0xFEu8 => .Unknown,
+        x if x >= 0x80u8 && x <= 0xFDu8 => .ProfileSpecific { offset: x - 0x80u8 },
+        raw => .Reserved { raw },
+    }
+}
+
+/// Encodes a `ClockAccuracy` back to its IEEE 1588-2019 `u8` wire code.
+pub fn ClockAccuracy.to_u8(a: ClockAccuracy) -> u8 {
+    match a {
+        .Ps1 => 0x17u8,
+        .Ps2_5 => 0x18u8,
+        .Ps10 => 0x19u8,
+        .Ps25 => 0x1Au8,
+        .Ps100 => 0x1Bu8,
+        .Ps250 => 0x1Cu8,
+        .Ns1 => 0x1Du8,
+        .Ns2_5 => 0x1Eu8,
+        .Ns10 => 0x1Fu8,
+        .Ns25 => 0x20u8,
+        .Ns100 => 0x21u8,
+        .Ns250 => 0x22u8,
+        .Us1 => 0x23u8,
+        .Us2_5 => 0x24u8,
+        .Us10 => 0x25u8,
+        .Us25 => 0x26u8,
+        .Us100 => 0x27u8,
+        .Us250 => 0x28u8,
+        .Ms1 => 0x29u8,
+        .Ms2_5 => 0x2Au8,
+        .Ms10 => 0x2Bu8,
+        .Ms25 => 0x2Cu8,
+        .Ms100 => 0x2Du8,
+        .Ms250 => 0x2Eu8,
+        .S1 => 0x2Fu8,
+        .S10 => 0x30u8,
+        .SGt10 => 0x31u8,
+        .ProfileSpecific { offset } => 0x80u8 + (offset & 0x7Fu8),
+        .Unknown => 0xFEu8,
+        .Reserved { raw } => raw,
+    }
+}
+
+/// 4-byte IEEE 1588-2019 §5.3.7 `ClockQuality`.
+@derive(Copy, Eq, Show)
+pub struct ClockQuality {
+    pub clock_class: u8
+    pub clock_accuracy: u8
+    pub offset_scaled_log_variance: u16
+}
+
+/// Constructs a `ClockQuality`.
+@inline(always)
+pub fn ClockQuality.new(
+    clock_class: u8,
+    clock_accuracy: u8,
+    offset_scaled_log_variance: u16,
+) -> ClockQuality {
+    ClockQuality { clock_class, clock_accuracy, offset_scaled_log_variance }
+}
+
+/// Returns the default unsynchronized ordinary clock quality (`class = 248, Unknown, 0xFFFF`).
+@inline(always)
+pub fn ClockQuality.default_ordinary() -> ClockQuality {
+    ClockQuality {
+        clock_class: 248u8,
+        clock_accuracy: CLOCK_ACCURACY_UNKNOWN,
+        offset_scaled_log_variance: 0xFFFFu16,
+    }
+}
+
+/// Decodes `q.clock_accuracy` into a symbolic `ClockAccuracy`.
+@inline(always)
+pub fn ClockQuality.accuracy(q: ClockQuality) -> ClockAccuracy {
+    ClockAccuracy.from_u8(q.clock_accuracy)
+}
+
+/// Parses a 4-byte big-endian `ClockQuality` at `buf[at..at+4]`.
+@inline(always)
+pub fn ClockQuality.parse_at(buf: [u8], at: u64) -> ClockQuality fails { PtpError } {
+    let end: u64 = checked_add_u64(at, 4u64)?
+    if end > buf.len() {
+        fail .Truncated { needed: end, available: buf.len() }
+    }
+    ClockQuality {
+        clock_class: buf[at],
+        clock_accuracy: buf[at + 1u64],
+        offset_scaled_log_variance: read_u16_be(buf, at + 2u64),
+    }
+}
+
+/// Serializes `q` into `dst[at..at+4]`.
+@inline(always)
+pub fn ClockQuality.write_slice(q: ClockQuality, mut dst: [u8], at: u64) fails { PtpError } {
+    let end: u64 = checked_add_u64(at, 4u64)?
+    if end > dst.len() {
+        fail .BufferTooSmall { needed: end, available: dst.len() }
+    }
+    dst[at] = q.clock_class
+    dst[at + 1u64] = q.clock_accuracy
+    store_u16_be(mut dst, at + 2u64, q.offset_scaled_log_variance)
+}
+
+/// Appends `q` (4 bytes BE) to `out`.
+@inline(always)
+pub fn ClockQuality.push_bytes(q: ClockQuality, mut out: std.bytes.Bytes) {
+    out.push_byte(q.clock_class)
+    out.push_byte(q.clock_accuracy)
+    out.push_u16_be(q.offset_scaled_log_variance)
+}
+
+// ---------------------------------------------------------------------------
+// 6. TimeSource — IEEE 1588-2019 §7.6.2.8 Table 6
+// ---------------------------------------------------------------------------
+
+/// Root time source of a PTP grandmaster clock (IEEE 1588-2019 §7.6.2.8).
+@derive(Copy, Eq, Show)
+pub enum TimeSource {
+    /// Atomic clock (`0x10`).
+    Atomic
+    /// GPS / GNSS satellite receiver (`0x20`).
+    Gps
+    /// Terrestrial radio distribution (`0x30`).
+    TerrestrialRadio
+    /// Serial time code such as IRIG-B (`0x39`).
+    SerialTimeCode
+    /// PTP network (`0x40`).
+    Ptp
+    /// NTP / SNTP (`0x50`).
+    Ntp
+    /// Manual hand-set clock (`0x60`).
+    HandSet
+    /// Other time source (`0x90`).
+    Other
+    /// Free-running internal oscillator (`0xA0`).
+    InternalOscillator
+    /// Profile-specific code (`0xF0..=0xFE`).
+    ProfileSpecific { pub raw: u8 }
+    /// Reserved code.
+    Reserved { pub raw: u8 }
+}
+
+/// Decodes a raw `u8` `timeSource` wire byte into `TimeSource`.
+@inline(always)
+pub fn TimeSource.from_u8(v: u8) -> TimeSource {
+    match v {
+        0x10u8 => .Atomic,
+        0x20u8 => .Gps,
+        0x30u8 => .TerrestrialRadio,
+        0x39u8 => .SerialTimeCode,
+        0x40u8 => .Ptp,
+        0x50u8 => .Ntp,
+        0x60u8 => .HandSet,
+        0x90u8 => .Other,
+        0xA0u8 => .InternalOscillator,
+        x if x >= 0xF0u8 && x <= 0xFEu8 => .ProfileSpecific { raw: x },
+        raw => .Reserved { raw },
+    }
+}
+
+/// Encodes `TimeSource` to its IEEE 1588-2019 `u8` wire byte.
+@inline(always)
+pub fn TimeSource.to_u8(ts: TimeSource) -> u8 {
+    match ts {
+        .Atomic => 0x10u8,
+        .Gps => 0x20u8,
+        .TerrestrialRadio => 0x30u8,
+        .SerialTimeCode => 0x39u8,
+        .Ptp => 0x40u8,
+        .Ntp => 0x50u8,
+        .HandSet => 0x60u8,
+        .Other => 0x90u8,
+        .InternalOscillator => 0xA0u8,
+        .ProfileSpecific { raw } => raw,
+        .Reserved { raw } => raw,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. SdoId, PtpVersion & PtpFlags
+// ---------------------------------------------------------------------------
+
+/// 12-bit IEEE 1588-2019 §7.1.4 `sdoId` (`0x000..=0xFFF`), split on the wire into
+/// `majorSdoId` (top 4 bits, header byte 0 high nibble) and `minorSdoId` (low 8 bits, byte 5).
+@derive(Copy, Eq, Show)
+pub struct SdoId {
+    pub value: u16
+}
+
+/// Returns the default IEEE 1588 `SdoId` (`0x000`).
+@inline(always)
+pub fn SdoId.default_ptp() -> SdoId {
+    SdoId { value: SDO_ID_DEFAULT }
+}
+
+/// Returns the IEEE 802.1AS gPTP `SdoId` (`0x100`).
+@inline(always)
+pub fn SdoId.gptp() -> SdoId {
+    SdoId { value: SDO_ID_GPTP }
+}
+
+/// Constructs a validated 12-bit `SdoId`, rejecting values `> 0x0FFF`.
+@inline(always)
+pub fn SdoId.new(value: u16) -> SdoId fails { PtpError } {
+    if value > MAX_SDO_ID {
+        fail .InvalidSdoId { value }
+    }
+    SdoId { value }
+}
+
+/// Constructs an `SdoId` from its 4-bit `major` (`0..=15`) and 8-bit `minor` parts.
+@inline(always)
+pub fn SdoId.from_parts(major: u8, minor: u8) -> SdoId fails { PtpError } {
+    if major > 0x0Fu8 {
+        fail .InvalidSdoId { value: (major.to_u16() << 8u16) | minor.to_u16() }
+    }
+    SdoId { value: (major.to_u16() << 8u16) | minor.to_u16() }
+}
+
+/// Returns the 4-bit `majorSdoId` (formerly `transportSpecific` in IEEE 1588-2008).
+@inline(always)
+pub fn SdoId.major(s: SdoId) -> u8 {
+    ((s.value >> 8u16) & 0x0Fu16).to_u8()
+}
+
+/// Returns the 8-bit `minorSdoId` (header byte 5).
+@inline(always)
+pub fn SdoId.minor(s: SdoId) -> u8 {
+    (s.value & 0xFFu16).to_u8()
+}
+
+/// PTP protocol version nibble pair: `major` (low nibble) and `minor` (high nibble of header byte 1).
+@derive(Copy, Eq, Show)
+pub struct PtpVersion {
+    pub major: u8
+    pub minor: u8
+}
+
+/// Returns PTPv2.0 (IEEE 1588-2008: `major = 2, minor = 0`).
+@inline(always)
+pub fn PtpVersion.v2_0() -> PtpVersion {
+    PtpVersion { major: PTP_VERSION_MAJOR_V2, minor: PTP_VERSION_MINOR_V2_0 }
+}
+
+/// Returns PTPv2.1 (IEEE 1588-2019: `major = 2, minor = 1`).
+@inline(always)
+pub fn PtpVersion.v2_1() -> PtpVersion {
+    PtpVersion { major: PTP_VERSION_MAJOR_V2, minor: PTP_VERSION_MINOR_V2_1 }
+}
+
+/// Constructs a validated `PtpVersion`, rejecting nibbles `>= 16`.
+@inline(always)
+pub fn PtpVersion.new(major: u8, minor: u8) -> PtpVersion fails { PtpError } {
+    if major >= 16u8 || minor >= 16u8 {
+        fail .InvalidVersionNibble { major, minor }
+    }
+    PtpVersion { major, minor }
+}
+
+/// Decodes header byte 1 (`(minor << 4) | major`).
+@inline(always)
+pub fn PtpVersion.from_byte(b: u8) -> PtpVersion {
+    PtpVersion { major: b & 0x0Fu8, minor: b >> 4u8 }
+}
+
+/// Encodes `v` into header byte 1 (`(minor << 4) | major`).
+@inline(always)
+pub fn PtpVersion.to_byte(v: PtpVersion) -> u8 {
+    ((v.minor & 0x0Fu8) << 4u8) | (v.major & 0x0Fu8)
+}
+
+/// Returns `true` if `v.major == 2`.
+@inline(always)
+pub fn PtpVersion.is_v2(v: PtpVersion) -> bool {
+    v.major == PTP_VERSION_MAJOR_V2
+}
+
+// Header flagField (2 octets stored in network wire order: `(octet6 << 8) | octet7`).
+// Octet 6 (byte 6 of PTP header):
+/// Octet 6 bit 0: `alternateMasterFlag`.
+pub const FLAG_ALTERNATE_MASTER: u16 = 0x0100u16
+/// Octet 6 bit 1: `twoStepFlag`.
+pub const FLAG_TWO_STEP: u16 = 0x0200u16
+/// Octet 6 bit 2: `unicastFlag`.
+pub const FLAG_UNICAST: u16 = 0x0400u16
+/// Octet 6 bit 5: `ptpProfileSpecific1`.
+pub const FLAG_PROFILE_SPECIFIC_1: u16 = 0x2000u16
+/// Octet 6 bit 6: `ptpProfileSpecific2`.
+pub const FLAG_PROFILE_SPECIFIC_2: u16 = 0x4000u16
+/// Octet 6 bit 7: `security` (IEEE 1588-2008 Annex K / reserved in 1588-2019).
+pub const FLAG_SECURITY: u16 = 0x8000u16
+
+// Octet 7 (byte 7 of PTP header):
+/// Octet 7 bit 0: `leap61`.
+pub const FLAG_LEAP61: u16 = 0x0001u16
+/// Octet 7 bit 1: `leap59`.
+pub const FLAG_LEAP59: u16 = 0x0002u16
+/// Octet 7 bit 2: `currentUtcOffsetValid`.
+pub const FLAG_CURRENT_UTC_OFFSET_VALID: u16 = 0x0004u16
+/// Octet 7 bit 3: `ptpTimescale`.
+pub const FLAG_PTP_TIMESCALE: u16 = 0x0008u16
+/// Octet 7 bit 4: `timeTraceable`.
+pub const FLAG_TIME_TRACEABLE: u16 = 0x0010u16
+/// Octet 7 bit 5: `frequencyTraceable`.
+pub const FLAG_FREQUENCY_TRACEABLE: u16 = 0x0020u16
+/// Octet 7 bit 6: `synchronizationUncertain` (IEEE 1588-2019).
+pub const FLAG_SYNCHRONIZATION_UNCERTAIN: u16 = 0x0040u16
+
+/// Mask of the 12 standard IEEE 1588-2019 Table 37 boolean flags (excluding bit 7 of octet 6).
+pub const FLAGS_IEEE1588_2019_MASK: u16 = 0x677Fu16
+
+/// 16-bit PTP header `flagField` stored in network big-endian order `(octet6 << 8) | octet7`.
+@derive(Copy, Eq, Show)
+pub struct PtpFlags {
+    pub raw: u16
+}
+
+/// Returns empty `PtpFlags` (`0x0000`).
+@inline(always)
+pub fn PtpFlags.empty() -> PtpFlags {
+    PtpFlags { raw: 0u16 }
+}
+
+/// Wraps a big-endian 16-bit flag word `(octet6 << 8) | octet7`.
+@inline(always)
+pub fn PtpFlags.from_raw(raw: u16) -> PtpFlags {
+    PtpFlags { raw }
+}
+
+/// Builds `PtpFlags` from wire octets 6 and 7.
+@inline(always)
+pub fn PtpFlags.from_octets(octet6: u8, octet7: u8) -> PtpFlags {
+    PtpFlags { raw: (octet6.to_u16() << 8u16) | octet7.to_u16() }
+}
+
+/// Returns wire octet 6 (`flagField[0]`).
+@inline(always)
+pub fn PtpFlags.octet0(f: PtpFlags) -> u8 {
+    ((f.raw >> 8u16) & 0xFFu16).to_u8()
+}
+
+/// Returns wire octet 7 (`flagField[1]`).
+@inline(always)
+pub fn PtpFlags.octet1(f: PtpFlags) -> u8 {
+    (f.raw & 0xFFu16).to_u8()
+}
+
+/// Returns `true` if all bits in `mask` are set.
+@inline(always)
+pub fn PtpFlags.has(f: PtpFlags, mask: u16) -> bool {
+    (f.raw & mask) == mask
+}
+
+/// Returns a copy with all bits in `mask` set.
+@inline(always)
+pub fn PtpFlags.with(f: PtpFlags, mask: u16) -> PtpFlags {
+    PtpFlags { raw: f.raw | mask }
+}
+
+/// Returns a copy with all bits in `mask` cleared.
+@inline(always)
+pub fn PtpFlags.without(f: PtpFlags, mask: u16) -> PtpFlags {
+    PtpFlags { raw: f.raw & (mask ^ 0xFFFFu16) }
+}
+
+/// Returns the 12 IEEE 1588-2019 defined flag bits masked with `FLAGS_IEEE1588_2019_MASK`.
+@inline(always)
+pub fn PtpFlags.defined_2019_bits(f: PtpFlags) -> u16 {
+    f.raw & FLAGS_IEEE1588_2019_MASK
+}
+
+@inline(always)
+pub fn PtpFlags.alternate_master(f: PtpFlags) -> bool { (f.raw & FLAG_ALTERNATE_MASTER) != 0u16 }
+@inline(always)
+pub fn PtpFlags.two_step(f: PtpFlags) -> bool { (f.raw & FLAG_TWO_STEP) != 0u16 }
+@inline(always)
+pub fn PtpFlags.unicast(f: PtpFlags) -> bool { (f.raw & FLAG_UNICAST) != 0u16 }
+@inline(always)
+pub fn PtpFlags.profile_specific_1(f: PtpFlags) -> bool { (f.raw & FLAG_PROFILE_SPECIFIC_1) != 0u16 }
+@inline(always)
+pub fn PtpFlags.profile_specific_2(f: PtpFlags) -> bool { (f.raw & FLAG_PROFILE_SPECIFIC_2) != 0u16 }
+@inline(always)
+pub fn PtpFlags.security(f: PtpFlags) -> bool { (f.raw & FLAG_SECURITY) != 0u16 }
+@inline(always)
+pub fn PtpFlags.leap61(f: PtpFlags) -> bool { (f.raw & FLAG_LEAP61) != 0u16 }
+@inline(always)
+pub fn PtpFlags.leap59(f: PtpFlags) -> bool { (f.raw & FLAG_LEAP59) != 0u16 }
+@inline(always)
+pub fn PtpFlags.current_utc_offset_valid(f: PtpFlags) -> bool { (f.raw & FLAG_CURRENT_UTC_OFFSET_VALID) != 0u16 }
+@inline(always)
+pub fn PtpFlags.ptp_timescale(f: PtpFlags) -> bool { (f.raw & FLAG_PTP_TIMESCALE) != 0u16 }
+@inline(always)
+pub fn PtpFlags.time_traceable(f: PtpFlags) -> bool { (f.raw & FLAG_TIME_TRACEABLE) != 0u16 }
+@inline(always)
+pub fn PtpFlags.frequency_traceable(f: PtpFlags) -> bool { (f.raw & FLAG_FREQUENCY_TRACEABLE) != 0u16 }
+@inline(always)
+pub fn PtpFlags.synchronization_uncertain(f: PtpFlags) -> bool { (f.raw & FLAG_SYNCHRONIZATION_UNCERTAIN) != 0u16 }

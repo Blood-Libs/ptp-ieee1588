@@ -1,0 +1,546 @@
+/// Unit tests for IEEE 1588-2008 / IEEE 1588-2019 core wire data types (`types.blood`),
+/// 34-byte header and all 10 Event/General message bodies (`message.blood`),
+/// stream iterators (`PtpPacketIter`, `FramedPtpIter`), and canonical writers (`writer.blood`).
+namespace ptp_ieee1588
+
+test "int128_exact_arithmetic_and_div_rem" {
+    let z: Int128 = Int128.zero()
+    assert z.is_zero()
+    assert !z.is_neg()
+
+    let a: Int128 = Int128.from_i64(-123_456_789i64)
+    let b: Int128 = Int128.from_i64(123_456_789i64)
+    assert a.is_neg()
+    assert a.neg() == b
+    assert a.add(b).is_zero()
+    assert b.sub(a) == Int128.from_i64(246_913_578i64)
+
+    // 48-bit max seconds * 10^9 + 999_999_999 ns (exceeds i64::MAX by > 30,000x!)
+    let max_ns: Int128 = Int128.mul_u64_u64(MAX_TIMESTAMP_SECONDS, NANOS_PER_SEC_U64)
+        .add(Int128.from_u64(999_999_999u64))
+    assert !max_ns.is_neg()
+    let (secs, rem): (u64, u32) = max_ns.div_rem_u32_nonneg(NANOS_PER_SEC)?
+    assert secs == MAX_TIMESTAMP_SECONDS
+    assert rem == 999_999_999u32
+
+    // Shift & signed truncating division
+    let neg_odd: Int128 = Int128.from_i64(-7i64)
+    assert neg_odd.div_by_2_trunc() == Int128.from_i64(-3i64)
+    assert neg_odd.ashr1() == Int128.from_i64(-4i64)
+    let scaled: Int128 = Int128.from_i64(-5i64).shl16().sub(Int128.from_i64(32768i64))
+    assert scaled.div_by_65536_trunc() == Int128.from_i64(-5i64)
+    assert Int128.from_i64(-5i64).cmp(Int128.from_i64(5i64)) is .Less
+}
+
+test "wire_timestamp_upstream_vectors_and_bounds" {
+    // Vectors from upstream statime-wire-ptp/src/common/timestamp.rs
+    let wire1: [u8; 10] = [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    let t1: WireTimestamp = WireTimestamp.parse(wire1)?
+    assert t1.seconds == 2u64
+    assert t1.nanos == 1u32
+
+    let wire2: [u8; 10] = [0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x10u8, 0x00u8, 0x00u8, 0x01u8]
+    let t2: WireTimestamp = WireTimestamp.parse(wire2)?
+    assert t2.seconds == 0x1000_0000_0002u64
+    assert t2.nanos == 0x1000_0001u32
+
+    let out: [u8; 10] = [0u8; 10]
+    t2.write_slice(mut out, 0u64)?
+    assert slice_eq(out, wire2)
+
+    // Full 48-bit round-trip through Int128 nanoseconds
+    let t_max: WireTimestamp = WireTimestamp.new(MAX_TIMESTAMP_SECONDS, 999_999_999u32)?
+    let rt_max: WireTimestamp = WireTimestamp.from_nanos_i128(t_max.to_nanos_i128())?
+    assert rt_max == t_max
+
+    // Signed difference and checked_add with nanosecond carry
+    let a: WireTimestamp = WireTimestamp.new(100u64, 700_000_000u32)?
+    let b: WireTimestamp = a.checked_add(0u64, 500_000_000u32)?
+    assert b.seconds == 101u64
+    assert b.nanos == 200_000_000u32
+    assert b.diff_nanos(a) == Int128.from_i64(500_000_000i64)
+    assert a.diff_nanos(b) == Int128.from_i64(-500_000_000i64)
+    assert a.checked_add_nanos(Int128.from_i64(500_000_000i64))? == b
+
+    // Rejections: seconds >= 2^48 and nanos >= 10^9
+    let bad_sec: Result<WireTimestamp, PtpError> = try WireTimestamp.new(MAX_TIMESTAMP_SECONDS + 1u64, 0u32)
+    assert bad_sec is .Err(.InvalidTimestampSeconds { .. })
+
+    let bad_ns_wire: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x3Bu8, 0x9Au8, 0xCAu8, 0x00u8] // 1_000_000_000
+    let bad_ns: Result<WireTimestamp, PtpError> = try WireTimestamp.parse(bad_ns_wire)
+    assert bad_ns == .Err(.InvalidTimestampNanos { nanos: 1_000_000_000u32 })
+}
+
+test "scaled_ns_upstream_vectors_and_conversions" {
+    // Vectors from upstream statime-wire-ptp/src/common/time_interval.rs
+    let w_pos: [u8; 8] = [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x80u8, 0x00u8]
+    let s_pos: ScaledNs = ScaledNs.parse_at(w_pos, 0u64)?
+    assert s_pos == ScaledNs.from_nanos(2.5f64)?
+    assert s_pos.raw() == 163_840i64
+    assert s_pos.to_nanos_trunc() == 2i64
+    assert s_pos.sub_nanos_frac() == 32_768i32
+    assert s_pos.to_nanos_f64() == 2.5f64
+
+    let w_neg: [u8; 8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x00u8, 0x00u8]
+    let s_neg: ScaledNs = ScaledNs.parse_at(w_neg, 0u64)?
+    assert s_neg == ScaledNs.from_nanos(-1.0f64)?
+    assert s_neg == ScaledNs.from_nanos_i64(-1i64)?
+    assert s_neg.to_nanos_f64() == -1.0f64
+
+    let sum: ScaledNs = s_pos.checked_add(s_neg)?
+    assert sum.to_nanos_f64() == 1.5f64
+
+    let too_big: ScaledNs = ScaledNs.from_raw(SCALED_NS_TOO_LARGE)
+    assert too_big.is_too_large()
+
+    // NaN rejected
+    let nan_val: f64 = 0.0f64 / 0.0f64
+    let nan_err: Result<ScaledNs, PtpError> = try ScaledNs.from_nanos(nan_val)
+    assert nan_err == .Err(.InvalidScaledNs)
+}
+
+test "clock_port_identity_formatting_and_enums" {
+    let cid: ClockIdentity = ClockIdentity.from_bytes([
+        0x00u8, 0x1Bu8, 0x21u8, 0xFFu8, 0xFEu8, 0xABu8, 0xCDu8, 0x09u8,
+    ])
+    assert cid.format() == "00-1b-21-ff-fe-ab-cd-09"
+    assert cid == ClockIdentity.from_mac_eui48([0x00u8, 0x1Bu8, 0x21u8, 0xABu8, 0xCDu8, 0x09u8])
+    assert ClockIdentity.from_u64_be(cid.to_u64_be()) == cid
+
+    let padded: ClockIdentity = ClockIdentity.from_mac_padded([1u8, 2u8, 3u8, 4u8, 5u8, 6u8])
+    assert padded == ClockIdentity.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8])
+
+    let pid: PortIdentity = PortIdentity.new(cid, 42u16)
+    assert pid.format() == "00-1b-21-ff-fe-ab-cd-09/42"
+    assert PortIdentity.all_ports().is_all_ports()
+    assert !pid.is_all_ports()
+
+    // Exhaustive 0..=255 round-trips for ClockAccuracy and TimeSource
+    let v: u64 = 0u64
+    while v < 256u64 {
+        let b: u8 = v.to_u8()
+        assert ClockAccuracy.from_u8(b).to_u8() == b
+        assert TimeSource.from_u8(b).to_u8() == b
+        v += 1u64
+    }
+
+    // SdoId and PtpVersion validation
+    let gptp: SdoId = SdoId.gptp()
+    assert gptp.major() == 1u8
+    assert gptp.minor() == 0u8
+    assert SdoId.from_parts(0x5u8, 0xBBu8)?.value == 0x5BBu16
+    let bad_sdo: Result<SdoId, PtpError> = try SdoId.new(0x1000u16)
+    assert bad_sdo == .Err(.InvalidSdoId { value: 0x1000u16 })
+}
+
+test "ptp_flags_all_13_bits_wireformat" {
+    let f: PtpFlags = PtpFlags.empty()
+        .with(FLAG_ALTERNATE_MASTER)
+        .with(FLAG_TWO_STEP)
+        .with(FLAG_UNICAST)
+        .with(FLAG_PROFILE_SPECIFIC_1)
+        .with(FLAG_PROFILE_SPECIFIC_2)
+        .with(FLAG_SECURITY)
+        .with(FLAG_LEAP61)
+        .with(FLAG_LEAP59)
+        .with(FLAG_CURRENT_UTC_OFFSET_VALID)
+        .with(FLAG_PTP_TIMESCALE)
+        .with(FLAG_TIME_TRACEABLE)
+        .with(FLAG_FREQUENCY_TRACEABLE)
+        .with(FLAG_SYNCHRONIZATION_UNCERTAIN)
+    assert f.octet0() == 0b1110_0111u8
+    assert f.octet1() == 0b0111_1111u8
+    assert f.alternate_master()
+    assert f.two_step()
+    assert f.unicast()
+    assert f.profile_specific_1()
+    assert f.profile_specific_2()
+    assert f.security()
+    assert f.leap61()
+    assert f.leap59()
+    assert f.current_utc_offset_valid()
+    assert f.ptp_timescale()
+    assert f.time_traceable()
+    assert f.frequency_traceable()
+    assert f.synchronization_uncertain()
+
+    let f2: PtpFlags = f.without(FLAG_SECURITY)
+    assert !f2.security()
+    assert f2.raw == FLAGS_IEEE1588_2019_MASK
+    assert f.defined_2019_bits() == FLAGS_IEEE1588_2019_MASK
+}
+
+test "header_upstream_wire_vector_and_v1_rejection" {
+    // Adapted from upstream statime-wire-ptp/src/messages/header.rs (using version 2.1 = 0x12)
+    let raw: [u8; 34] = [
+        0x59u8, 0x12u8, 0x00u8, 0x36u8, // majorSdo=5, DelayResp(9), v2.1, len=54
+        0xAAu8, 0xBBu8,                 // domain=0xAA, minorSdo=0xBB -> SdoId=0x5BB
+        0x45u8, 0x2Au8,                 // alt_master|unicast|ps2, leap59|ptp_timescale|freq_traceable
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x80u8, 0x00u8, // 1.5 ns
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, // messageTypeSpecific
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 0x55u8, 0x55u8, // sourcePortIdentity
+        0xDEu8, 0xADu8,                 // sequenceId
+        0x03u8, 0xFEu8,                 // controlField=3, logMessageInterval=-2
+    ]
+    assert is_compatible_ptpv2(raw)
+    let h: PtpHeader = PtpHeader.parse(raw)?
+    assert h.sdo_id.value == 0x5BBu16
+    assert h.major_sdo_id() == 5u8
+    assert h.transport_specific() == 5u8
+    assert h.minor_sdo_id() == 0xBBu8
+    assert h.message_type is .DelayResp
+    assert h.version == PtpVersion.v2_1()
+    assert h.message_length == 54u16
+    assert h.domain_number == 0xAAu8
+    assert h.flags.alternate_master()
+    assert !h.flags.two_step()
+    assert h.flags.unicast()
+    assert !h.flags.profile_specific_1()
+    assert h.flags.profile_specific_2()
+    assert !h.flags.leap61()
+    assert h.flags.leap59()
+    assert h.flags.ptp_timescale()
+    assert h.flags.frequency_traceable()
+    assert h.correction_field == ScaledNs.from_nanos(1.5f64)?
+    assert h.message_type_specific == 0x1122_3344u32
+    assert h.source_port_identity.clock_identity == ClockIdentity.from_bytes([0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8])
+    assert h.source_port_identity.port_number == 0x5555u16
+    assert h.sequence_id == 0xDEADu16
+    assert h.control_field == 3u8
+    assert h.log_message_interval == -2i8
+
+    // PTPv1 header rejected
+    let v1: [u8; 34] = [0u8; 34]
+    v1[1u64] = 0x01u8 // major = 1
+    v1[3u64] = 44u8
+    assert !is_compatible_ptpv2(v1)
+    let rej_v1: Result<PtpHeader, PtpError> = try PtpHeader.parse(v1)
+    assert rej_v1 == .Err(.UnsupportedVersion { major: 1u8, minor: 0u8 })
+}
+
+test "all_10_message_types_roundtrip_slice_and_owned" {
+    let src: PortIdentity = PortIdentity.new(
+        ClockIdentity.from_bytes([0x00u8, 0x1Bu8, 0x21u8, 0xFFu8, 0xFEu8, 0x10u8, 0x20u8, 0x30u8]),
+        1u16,
+    )
+    let req: PortIdentity = PortIdentity.new(
+        ClockIdentity.from_bytes([0xAAu8, 0xBBu8, 0xCCu8, 0xFFu8, 0xFEu8, 0x01u8, 0x02u8, 0x03u8]),
+        2u16,
+    )
+    let ts: WireTimestamp = WireTimestamp.new(1_735_600_123u64, 456_789_012u32)?
+    let gm: ClockIdentity = ClockIdentity.from_bytes([0x00u8, 0x01u8, 0x02u8, 0xFFu8, 0xFEu8, 0x99u8, 0x88u8, 0x77u8])
+
+    let bodies: Vec<PtpBody> = [
+        .Sync(SyncBody { origin_timestamp: ts }),
+        .DelayReq(DelayReqBody { origin_timestamp: ts }),
+        .PdelayReq(PdelayReqBody { origin_timestamp: ts }),
+        .PdelayResp(PdelayRespBody { request_receipt_timestamp: ts, requesting_port_identity: req }),
+        .FollowUp(FollowUpBody { precise_origin_timestamp: ts }),
+        .DelayResp(DelayRespBody { receive_timestamp: ts, requesting_port_identity: req }),
+        .PdelayRespFollowUp(PdelayRespFollowUpBody { response_origin_timestamp: ts, requesting_port_identity: req }),
+        .Announce(AnnounceBody {
+            origin_timestamp: ts,
+            current_utc_offset: 37i16,
+            reserved: 0u8,
+            grandmaster_priority1: 128u8,
+            grandmaster_clock_quality: ClockQuality.new(6u8, CLOCK_ACCURACY_NS25, 0x4E5Du16),
+            grandmaster_priority2: 128u8,
+            grandmaster_identity: gm,
+            steps_removed: 2u16,
+            time_source: .Gps,
+        }),
+        .Signaling(SignalingBody { target_port_identity: req }),
+        .Management(ManagementBody {
+            target_port_identity: PortIdentity.all_ports(),
+            starting_boundary_hops: 4u8,
+            boundary_hops: 3u8,
+            action: .Get,
+            reserved: 0u8,
+        }),
+    ]
+
+    let sw: SlicePtpWriter = SlicePtpWriter.new()
+    let ow: PtpWriter = PtpWriter.new()
+    let sbuf: [u8; 1024] = [0u8; 1024]
+
+    let i: u64 = 0u64
+    while i < bodies.len() {
+        let body: PtpBody = bodies[i]
+        let mt: MessageType = body.message_type()
+        let hdr: PtpHeader = PtpHeader {
+            sdo_id: if i == 4u64 { SdoId.gptp() } else { SdoId.default_ptp() },
+            message_type: mt,
+            version: PtpVersion.v2_1(),
+            message_length: mt.min_message_len(),
+            domain_number: (i * 3u64).to_u8(),
+            flags: PtpFlags.empty().with(FLAG_TWO_STEP).with(FLAG_PTP_TIMESCALE),
+            correction_field: ScaledNs.from_raw((i.to_i64() - 5i64) * 65536i64 + 1024i64),
+            message_type_specific: 0u32,
+            source_port_identity: src,
+            sequence_id: (1000u64 + i).to_u16(),
+            control_field: mt.legacy_control_field(),
+            log_message_interval: -3i8,
+        }
+        let n1: u64 = sw.write_packet(mut sbuf, hdr, body)?
+        let n2: u64 = ow.write_packet(hdr, body)?
+        assert n1 == n2
+        assert n1 == mt.min_message_len().to_u64()
+        i += 1u64
+    }
+
+    // SlicePtpWriter and PtpWriter produce identical byte streams
+    assert sw.position() == ow.len()
+    assert slice_eq(sbuf[0u64..sw.position()], ow.view_of())
+
+    // Stream-parse all 10 concatenated packets with PtpPacketIter
+    let it: PtpPacketIter = PtpPacketIter.new(sbuf[0u64..sw.position()])
+    let count: u64 = 0u64
+    loop {
+        let .Some(pkt) = it.next()? else { break }
+        assert pkt.body == bodies[count]
+        assert pkt.header.sequence_id == (1000u64 + count).to_u16()
+        assert pkt.header.domain_number == (count * 3u64).to_u8()
+        assert !pkt.has_tlvs()
+        count += 1u64
+    }
+    assert count == 10u64
+    assert it.remaining() == 0u64
+}
+
+test "trailing_l2_padding_and_framed_stream_iter" {
+    let hdr: PtpHeader = PtpHeader.new(.Sync, 0u8, PortIdentity.zero(), 7u16)
+    let body: PtpBody = .Sync(SyncBody { origin_timestamp: WireTimestamp.new(42u64, 123u32)? })
+    let buf: [u8; 64] = [0u8; 64]
+    let w: SlicePtpWriter = SlicePtpWriter.new()
+    let n: u64 = w.write_packet(mut buf, hdr, body)?
+    assert n == 44u64
+    // Append 16 bytes of Ethernet L2 zero padding
+    let pkt: PtpPacketView = parse_packet(buf[0u64..60u64])?
+    assert pkt.wire_bytes.len() == 44u64
+    assert pkt.header.sequence_id == 7u16
+
+    // parse_packet_exact rejects trailing bytes
+    let exact_err: Result<PtpPacketView, PtpError> = try parse_packet_exact(buf[0u64..60u64])
+    assert exact_err is .Err(.TrailingTlvBytes { remaining: 16u64 })
+
+    // FramedPtpIter over two u16 LE length-prefixed packets
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u16_le(44u16)
+    stream.push_bytes(buf[0u64..44u64])
+    stream.push_u16_le(44u16)
+    stream.push_bytes(buf[0u64..44u64])
+    let fit: FramedPtpIter = FramedPtpIter.new(stream.view_of())
+    let p1: PtpPacketView = fit.next()? ?? fail PtpError.InvalidWriterState
+    let p2: PtpPacketView = fit.next()? ?? fail PtpError.InvalidWriterState
+    assert p1.header.sequence_id == 7u16
+    assert p2.header.sequence_id == 7u16
+    assert fit.next()? is .None
+}
+
+test "message_type_classification_and_malformed_rejections" {
+    assert MessageType.Sync.is_event()
+    assert MessageType.DelayReq.is_event()
+    assert MessageType.PdelayReq.is_event()
+    assert MessageType.PdelayResp.is_event()
+    assert !MessageType.Sync.is_general()
+    assert MessageType.FollowUp.is_general()
+    assert MessageType.DelayResp.is_general()
+    assert MessageType.PdelayRespFollowUp.is_general()
+    assert MessageType.Announce.is_general()
+    assert MessageType.Signaling.is_general()
+    assert MessageType.Management.is_general()
+
+    // Unknown messageType 0x4..0x7, 0xE, 0xF
+    let bad_mt: [u8; 44] = [0u8; 44]
+    bad_mt[0u64] = 0x05u8
+    bad_mt[1u64] = 0x12u8
+    bad_mt[3u64] = 44u8
+    let got_bad_mt: Result<PtpPacketView, PtpError> = try parse_packet(bad_mt)
+    assert got_bad_mt is .Err(.UnknownMessageType { raw: 5u8 })
+
+    // Announce declaring messageLength = 60 (< 64) rejected
+    let short_ann: [u8; 64] = [0u8; 64]
+    short_ann[0u64] = MSG_ANNOUNCE
+    short_ann[1u64] = 0x12u8
+    short_ann[3u64] = 60u8
+    let got_short_ann: Result<PtpPacketView, PtpError> = try parse_packet(short_ann)
+    assert got_short_ann is .Err(.InvalidMessageLength { declared: 60u16, min_required: 64u16 })
+
+    // Truncated packet (messageLength = 50, buffer = 44) rejected
+    let trunc_pkt: [u8; 44] = [0u8; 44]
+    trunc_pkt[0u64] = MSG_SYNC
+    trunc_pkt[1u64] = 0x12u8
+    trunc_pkt[3u64] = 50u8
+    let got_trunc: Result<PtpPacketView, PtpError> = try parse_packet(trunc_pkt)
+    assert got_trunc is .Err(.Truncated { needed: 50u64, available: 44u64 })
+}
+
+test "upstream_statime_exact_body_vectors" {
+    // Exact byte vectors from upstream statime-wire-ptp/src/messages/{announce,sync,delay_resp,p_delay_req,p_delay_resp,p_delay_resp_follow_up}.rs
+    let hdr_base: PtpHeader = PtpHeader.new(.Announce, 0u8, PortIdentity.zero(), 1u16)
+    let buf: [u8; 96] = [0u8; 96]
+
+    // Announce upstream vector (30 bytes)
+    let ann_wire: [u8; 30] = [
+        0x00u8, 0x00u8, 0x45u8, 0xB1u8, 0x11u8, 0x5Au8, 0x0Au8, 0x73u8, 0x46u8, 0x60u8,
+        0x00u8, 0x00u8, 0x00u8, 0x60u8, 0x00u8, 0x00u8, 0x00u8, 0x80u8, 0x63u8,
+        0xFFu8, 0xFFu8, 0x00u8, 0x09u8, 0xBAu8, 0xF8u8, 0x21u8, 0x00u8,
+        0x00u8, 0x80u8, 0x80u8,
+    ]
+    let w: SlicePtpWriter = SlicePtpWriter.new()
+    let _ = w.write_packet(mut buf, hdr_base, .Announce(AnnounceBody {
+        origin_timestamp: WireTimestamp.new(1_169_232_218u64, 175_326_816u32)?,
+        current_utc_offset: 0i16,
+        reserved: 0u8,
+        grandmaster_priority1: 96u8,
+        grandmaster_clock_quality: ClockQuality.new(0u8, 0u8, 128u16),
+        grandmaster_priority2: 99u8,
+        grandmaster_identity: ClockIdentity.from_bytes([0xFFu8, 0xFFu8, 0x00u8, 0x09u8, 0xBAu8, 0xF8u8, 0x21u8, 0x00u8]),
+        steps_removed: 128u16,
+        time_source: .Reserved { raw: 0x80u8 },
+    }))?
+    assert slice_eq(buf[34u64..64u64], ann_wire)
+    let ann_pkt: PtpPacketView = parse_packet_exact(buf[0u64..64u64])?
+    assert match ann_pkt.body {
+        .Announce(a) => a.origin_timestamp.seconds == 1_169_232_218u64 && a.grandmaster_priority1 == 96u8 && a.steps_removed == 128u16,
+        _ => false,
+    }
+
+    // DelayResp / PdelayResp / PdelayRespFollowUp upstream vector (20 bytes)
+    let resp_wire: [u8; 20] = [
+        0x00u8, 0x00u8, 0x45u8, 0xB1u8, 0x11u8, 0x5Au8, 0x0Au8, 0x64u8, 0xFAu8, 0xB0u8,
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0Au8,
+    ]
+    w.reset()
+    let dr_hdr: PtpHeader = PtpHeader.new(.DelayResp, 0u8, PortIdentity.zero(), 2u16)
+    let _ = w.write_packet(mut buf, dr_hdr, .DelayResp(DelayRespBody {
+        receive_timestamp: WireTimestamp.new(1_169_232_218u64, 174_389_936u32)?,
+        requesting_port_identity: PortIdentity.new(
+            ClockIdentity.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]),
+            0x090Au16,
+        ),
+    }))?
+    assert slice_eq(buf[34u64..54u64], resp_wire)
+}
+
+test "writer_state_guards_and_error_paths" {
+    let buf: [u8; 64] = [0u8; 64]
+    let w: SlicePtpWriter = SlicePtpWriter.new()
+    let hdr: PtpHeader = PtpHeader.new(.Sync, 0u8, PortIdentity.zero(), 1u16)
+    let body: PtpBody = .Sync(SyncBody { origin_timestamp: WireTimestamp.zero() })
+
+    // finish_packet without begin -> InvalidWriterState
+    let r_fin: Result<u64, PtpError> = try w.finish_packet(mut buf)
+    assert r_fin == .Err(.InvalidWriterState)
+    // push_pad_tlv without begin -> InvalidWriterState
+    let r_pad: Result<(), PtpError> = try w.push_pad_tlv(mut buf, 2u16)
+    assert r_pad == .Err(.InvalidWriterState)
+
+    // Double begin -> InvalidWriterState
+    w.begin_packet(mut buf, hdr, body)?
+    assert w.is_packet_open()
+    let r_dbl: Result<(), PtpError> = try w.begin_packet(mut buf, hdr, body)
+    assert r_dbl == .Err(.InvalidWriterState)
+
+    // Odd TLV length rejected
+    let r_odd1: Result<(), PtpError> = try w.push_pad_tlv(mut buf, 3u16)
+    assert r_odd1 is .Err(.OddTlvLength { .. })
+    let r_odd2: Result<(), PtpError> = try w.push_raw_tlv(mut buf, TLV_PAD, [1u8, 2u8, 3u8])
+    assert r_odd2 is .Err(.OddTlvLength { .. })
+
+    // BufferTooSmall when destination is shorter than header+body
+    let tiny: [u8; 20] = [0u8; 20]
+    let w2: SlicePtpWriter = SlicePtpWriter.new()
+    let r_small: Result<(), PtpError> = try w2.begin_packet(mut tiny, hdr, body)
+    assert r_small is .Err(.BufferTooSmall { .. })
+
+    // SlicePtpWriter.at offset + finish
+    let _ = w.finish_packet(mut buf)?
+    assert !w.is_packet_open()
+    let w3: SlicePtpWriter = SlicePtpWriter.at(8u64)
+    assert w3.position() == 8u64
+    let n3: u64 = w3.write_packet(mut buf, hdr, body)?
+    assert n3 == 44u64
+    assert w3.position() == 52u64
+}
+
+test "owned_ptp_writer_reuse_clear_and_into_vec" {
+    let w: PtpWriter = PtpWriter.with_capacity(256u64)
+    assert w.is_empty()
+    let hdr: PtpHeader = PtpHeader.new(.Signaling, 0u8, PortIdentity.zero(), 10u16)
+    let body: PtpBody = .Signaling(SignalingBody { target_port_identity: PortIdentity.all_ports() })
+    w.begin_packet(hdr, body)?
+    w.push_request_unicast_tlv(RequestUnicastTransmissionTlv {
+        message_type: .Sync,
+        reserved: 0u8,
+        log_inter_message_period: -3i8,
+        duration_field: 120u32,
+    })?
+    let n1: u64 = w.finish_packet()?
+    assert n1 == 54u64
+    assert w.len() == 54u64
+
+    w.clear()
+    assert w.is_empty()
+    w.begin_packet(hdr, body)?
+    w.push_pad_tlv(6u16)?
+    let n2: u64 = w.finish_packet()?
+    assert n2 == 54u64
+    let raw: Vec<u8> = w.into_vec()?
+    assert raw.len() == 54u64
+    let pkt: PtpPacketView = parse_packet_exact(raw.view_of())?
+    assert pkt.header.message_length == 54u16
+}
+
+test "stream_iterators_error_handling" {
+    // PtpPacketIter fails on truncated trailing packet
+    let buf: [u8; 64] = [0u8; 64]
+    let w: SlicePtpWriter = SlicePtpWriter.new()
+    let hdr: PtpHeader = PtpHeader.new(.Sync, 0u8, PortIdentity.zero(), 1u16)
+    let _ = w.write_packet(mut buf, hdr, .Sync(SyncBody { origin_timestamp: WireTimestamp.zero() }))?
+    // Add 10 garbage bytes after first valid 44B packet
+    buf[44u64] = 0x00u8
+    buf[45u64] = 0x12u8
+    let pit: PtpPacketIter = PtpPacketIter.new(buf[0u64..54u64])
+    let p0: PtpPacketView = pit.next()? ?? fail PtpError.InvalidWriterState
+    assert p0.header.sequence_id == 1u16
+    assert pit.offset() == 44u64
+    assert pit.remaining() == 10u64
+    let r_pnext: Result<Option<PtpPacketView>, PtpError> = try pit.next()
+    assert r_pnext is .Err(.Truncated { .. })
+
+    // FramedPtpIter rejects 1-byte trailer and zero-length frame
+    let bad_len_1: [u8; 1] = [0x2Cu8]
+    let f1: FramedPtpIter = FramedPtpIter.new(bad_len_1)
+    let r_f1: Result<Option<PtpPacketView>, PtpError> = try f1.next()
+    assert r_f1 is .Err(.Truncated { .. })
+
+    let zero_frame: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let f2: FramedPtpIter = FramedPtpIter.new(zero_frame)
+    let r_f2: Result<Option<PtpPacketView>, PtpError> = try f2.next()
+    assert r_f2 is .Err(.Truncated { .. })
+}
+
+test "management_actions_and_ptp_version_edges" {
+    let a: u64 = 0u64
+    while a < 16u64 {
+        let m: ManagementAction = ManagementAction.from_u8(a.to_u8())
+        assert m.to_u8() == a.to_u8()
+        a += 1u64
+    }
+    assert ManagementAction.from_u8(0u8) is .Get
+    assert ManagementAction.from_u8(1u8) is .Set
+    assert ManagementAction.from_u8(2u8) is .Response
+    assert ManagementAction.from_u8(3u8) is .Command
+    assert ManagementAction.from_u8(4u8) is .Acknowledge
+    assert ManagementAction.from_u8(5u8) is .Reserved { raw: 5u8 }
+
+    assert PtpVersion.v2_0().to_byte() == 0x02u8
+    assert PtpVersion.v2_1().to_byte() == 0x12u8
+    assert PtpVersion.v2_0().is_v2()
+    assert PtpVersion.v2_1().is_v2()
+    let r_v1: Result<PtpVersion, PtpError> = try PtpVersion.new(16u8, 0u8)
+    assert r_v1 is .Err(.InvalidVersionNibble { .. })
+    let r_v2: Result<PtpVersion, PtpError> = try PtpVersion.new(2u8, 16u8)
+    assert r_v2 is .Err(.InvalidVersionNibble { .. })
+}
