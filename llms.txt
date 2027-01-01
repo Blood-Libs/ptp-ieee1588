@@ -1,0 +1,27 @@
+# ptp-ieee1588 (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc IEEE 1588-2019 PTPv2/v2.1 & IEEE 802.1AS gPTP binary wire codec: all 10 message types, TLVs, Path Trace, BMCA & SlicePtpWriter
+
+- Version: v0.1.0
+- Package name: ptp_ieee1588
+- Install: `blood pkg add github:Blood-Libs/ptp-ieee1588@v0.1.0 --name ptp_ieee1588`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/ptp-ieee1588
+- Docs: https://blood-libs.github.io/ptp-ieee1588/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.072 ms vs Rust 0.071 ms (0.98x Rust/Blood)
+- WASM32: Blood 0.088 ms vs Rust 0.127 ms
+- Native ELF: Blood 147.3 KiB vs Rust 302.3 KiB (-51%)
+- Peak RSS: Blood 1908 KiB vs Rust 2156 KiB (-12%)
+
+## Modules (6 source files, 5840 LOC, 30 pub fn)
+- `bmca.blood` (408 LOC, 5 pub fn, 5 pub types)
+- `error.blood` (232 LOC, 21 pub fn, 1 pub types)
+- `message.blood` (657 LOC, 3 pub fn, 43 pub types)
+- `tlv.blood` (684 LOC, 1 pub fn, 43 pub types)
+- `types.blood` (1258 LOC, 0 pub fn, 64 pub types)
+- `writer.blood` (923 LOC, 0 pub fn, 2 pub types)
